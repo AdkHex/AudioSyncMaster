@@ -1,6 +1,6 @@
 """Run an engine checkout over the measurement bench the way MkvBatchMux does.
 
-    FFMPEG_DIR=... python run_bench.py ENGINE_ROOT CASES_DIR OUT.json [--jobs 4] [--only a,b] [--timeline]
+    FFMPEG_DIR=... python run_bench.py ENGINE_ROOT CASES_DIR OUT.json [--jobs 4] [--only a,b] [--timeline] [--apps]
 
 ENGINE_ROOT is any directory holding an ``audiosync`` package -- this checkout
 (``.``), or another revision extracted with ``git archive`` -- so two engines
@@ -9,6 +9,9 @@ can be compared case for case.
 Pass 1: survey, 6 x 45 s windows, +-60 s, timeline off (the app's defaults).
 Pass 2: for a pair the app would search again (error, no delay, confidence < 0.5):
         the fast route over +-300 s.
+--apps asks instead as both apps do since the engine took the wider search
+in: one call with the whole timeline on for a pair that is not one clean delay
+and +-300 s for one nothing was found for (python/bridge.py's defaults).
 Scored on the value the app fills in: delayAtStartMs, else delayMs.
 """
 import json, os, sys, time
@@ -28,10 +31,18 @@ def expected(t):
     return base + t["decode_shift_ms"] + t.get("latency_ms", 0.0) - comp(t["secondary"])
 
 
-def run_case(engine_root, name, t, timeline):
+def run_case(engine_root, name, t, timeline, apps=False):
     sys.path.insert(0, engine_root)
     from audiosync.analyze import analyze_pair
     t0 = time.time()
+    if apps:
+        # One call, as python/bridge.py makes it for both apps: the engine
+        # itself goes on to the whole timeline and the wider search.
+        r = analyze_pair(t["primary"], t["secondary"], window_s=45.0, window_count=6, max_offset_ms=60000.0,
+                         prefer_fast=False, timeline=True, wide_ms=300000.0).to_dict()
+        r["_elapsed_s"] = round(time.time() - t0, 2)
+        r["_passes"] = "apps+wide" if r.get("searchedWide") else "apps"
+        return name, r
     r = analyze_pair(t["primary"], t["secondary"], window_s=45.0, window_count=6, max_offset_ms=60000.0,
                      prefer_fast=False, timeline=timeline).to_dict()
     survey_s = time.time() - t0
@@ -106,13 +117,14 @@ def main():
     jobs = int(sys.argv[sys.argv.index("--jobs") + 1]) if "--jobs" in sys.argv else 4
     only = set(sys.argv[sys.argv.index("--only") + 1].split(",")) if "--only" in sys.argv else None
     timeline = "--timeline" in sys.argv
+    apps = "--apps" in sys.argv
     os.environ["PATH"] = os.environ["FFMPEG_DIR"] + os.pathsep + os.environ["PATH"]
     truth = json.load(open(os.path.join(cases_dir, "truth.json")))
     names = [n for n in truth if only is None or n in only]
     results = {}
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=jobs) as pool:
-        futs = [pool.submit(run_case, engine_root, n, truth[n], timeline) for n in names]
+        futs = [pool.submit(run_case, engine_root, n, truth[n], timeline, apps) for n in names]
         for f in as_completed(futs):
             name, r = f.result()
             results[name] = r

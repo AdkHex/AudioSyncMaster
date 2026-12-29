@@ -530,6 +530,21 @@ def test_the_delay_checks_the_app_turns_off_are_skipped():
     assert result["cutPositionS"] is None, result["cutPositionS"]
 
 
+def test_a_result_says_how_big_its_cuts_are_and_whether_it_was_searched_wider():
+    """What an app needs to tell a minor cut from a different cut of the film,
+    and to know the engine already searched a pair as far as it searches."""
+    case = _case("local_cut")
+    events, _ = run_bridge([{
+        "command": "analyze", "mode": "series", "windowSeconds": 6.0, "windowCount": 6,
+        "pairs": [{"primaryPath": case["primary"], "secondaryPath": case["secondary"], "key": "cut"}],
+    }])
+    result = next(e for e in events if e["type"] == "result")
+    assert result["isLikelyCut"] and result["cutCount"] >= 1, result
+    assert result["largestCutMs"] > result["slipLimitMs"], result["largestCutMs"]
+    assert result["isMinorCuts"] == (result["largestCutMs"] <= result["minorCutLimitMs"]), result
+    assert result["searchedWide"] is False, "a pair the first search placed is not searched again"
+
+
 # ------------------------------------------------------------------ encode
 
 ENCODE_ANY_OS = {"AUDIOSYNC_ENCODE_ANY_OS": "1"}

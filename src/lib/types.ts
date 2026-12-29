@@ -106,6 +106,17 @@ export interface SyncResult {
   primaryFps?: number | null;
   secondaryFps?: number | null;
   isLikelyCut?: boolean | null;
+  /** Every step is about a frame or less: the delay holds, nothing to do. */
+  isMinorSlip?: boolean | null;
+  /** Cuts of a second or two each and nothing else (black between scenes
+   *  one file holds and the other does not): the delay stops holding at the
+   *  first, and cutting or padding the dub there mends it. */
+  isMinorCuts?: boolean | null;
+  cutCount?: number | null;
+  largestCutMs?: number | null;
+  /** The engine searched this pair again, further out, because the first
+   *  search placed nothing. */
+  searchedWide?: boolean | null;
   /** Where the cut is in the video's timeline, how tightly that was pinned
    *  down, and how far the offset jumps there. Present only when isLikelyCut. */
   cutPositionS?: number | null;
@@ -260,13 +271,18 @@ export interface AppSettings {
    *  Needs the voice tools installed; on by default. */
   fixVoices: boolean;
   /** Delay finding: report a cut between the sample windows and probe for
-   *  where it is. Off by default: the delay is the same either way (the one
+   *  where it is. On by default; the delay is the same either way (the one
    *  before the cut), and off it comes with a note instead. */
   cutCheck: boolean;
   /** Delay finding: when the sample windows do not settle a pair, lay the
    *  dub along the whole video and list every cut, gap and frame-rate
-   *  change. Off by default, since it reads both files end to end. */
+   *  change. On by default: a pair at one delay never reaches it, and one
+   *  that is not is exactly the pair to read end to end. */
   timelineCheck: boolean;
+  /** Which defaults the two checks above were saved under. Settings from
+   *  before they were on by default (anything but DELAY_CHECKS) take the
+   *  new defaults once; a choice made since is kept. */
+  delayChecks?: number;
   /** Delay finding: when nothing matches at the files' own speed, try the
    *  standard frame-rate conversions. On by default, since it only runs on
    *  a pair that would otherwise fail. */
@@ -285,6 +301,10 @@ export const DUB_RATES: { value: number; label: string }[] = [
   { value: 30, label: "30 fps" },
 ];
 
+/** The generation of the delay checks' defaults: 2 is both on, which is also
+ *  what MKVBatchMux sends, so the two apps measure a pair the same way. */
+export const DELAY_CHECKS = 2;
+
 export const DEFAULT_SETTINGS: AppSettings = {
   windowSeconds: 45,
   windowCount: 6,
@@ -300,8 +320,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   dubFillUnmatched: false,
   dubRate: null,
   fixVoices: true,
-  cutCheck: false,
-  timelineCheck: false,
+  cutCheck: true,
+  timelineCheck: true,
+  delayChecks: DELAY_CHECKS,
   rateCheck: true,
   autoUpdateCheck: true,
 };
@@ -620,6 +641,13 @@ export const UNMATCHED_FILL_NOTE = "dub audible but did not correlate; replaced"
 
 export function isUnmatchedFill(segment: DubSegment): boolean {
   return segment.kind === "fill" && segment.note === UNMATCHED_FILL_NOTE;
+}
+
+/** A cut that keeps a delay from being used: any step the engine did not
+ *  call a slip of about a frame, which cannot be seen. The same rule
+ *  MKVBatchMux fills a delay in by. */
+export function isBlockingCut(result: Pick<SyncResult, "isLikelyCut" | "isMinorSlip">): boolean {
+  return Boolean(result.isLikelyCut) && !result.isMinorSlip;
 }
 
 /** The note on a fill in a draft plan: the engine has not placed dub there

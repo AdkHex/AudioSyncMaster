@@ -27,6 +27,9 @@ describe("result status", () => {
     expect(resultState(base)).toEqual(["ok", "Matched"]);
     expect(resultState(r({ error: "The video has no audio track.", delayMs: null }))).toEqual(["bad", "No audio"]);
     expect(resultState(r({ isLikelyCut: true }))).toEqual(["warn", "Different cut"]);
+    // A cut is said by its size: a frame's slip, black between scenes, a scene.
+    expect(resultState(r({ isLikelyCut: true, isMinorSlip: true }))).toEqual(["warn", "Minor slip"]);
+    expect(resultState(r({ isLikelyCut: true, isMinorCuts: true, cutCount: 2, largestCutMs: 500 }))).toEqual(["warn", "Minor cuts"]);
     expect(resultState(r({ isRateMismatch: true, hasSignificantDrift: true }))).toEqual(["ok", "Matched"]);
     expect(resultState(r({ hasSignificantDrift: true }))).toEqual(["warn", "Drifting"]);
     expect(resultState(r({ confidence: 0.31 }))).toEqual(["warn", "Low confidence"]);

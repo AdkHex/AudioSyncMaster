@@ -38,6 +38,9 @@ class BatchOptions:
     find_speed: bool = True
     """Try the standard frame-rate conversions when a pair finds nothing at
     its own speed."""
+    wide_ms: Optional[float] = None
+    """Search a pair nothing was found for again, this far (see
+    ``analyze.analyze_pair``). None does not."""
 
 
 class BatchEvents:
@@ -107,6 +110,7 @@ def run_batch(
                 timeline=options.timeline,
                 find_cuts=options.find_cuts,
                 find_speed=options.find_speed,
+                wide_ms=options.wide_ms,
                 progress=(
                     (lambda percent: events.on_pair_progress(name, percent))
                     if events.on_pair_progress

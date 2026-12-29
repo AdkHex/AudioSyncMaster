@@ -171,6 +171,20 @@ def test_start_offset_ignores_drift_too_small_to_report():
     )
 
 
+def _reported_cut(result):
+    """The cut a result reports, as (position_s, magnitude_ms, uncertainty_s).
+
+    The survey gives its own estimate of one. Where the whole timeline was
+    laid -- which a pair this short used to be too short for -- the cut is
+    the first place the dub departs from the video.
+    """
+    if result.cut is not None:
+        return result.cut.position_s, result.cut.magnitude_ms, result.cut.uncertainty_s
+    assert result.edits, "no cut is reported: neither an estimate of one nor an edit on the timeline"
+    edit = result.edits[0]
+    return edit["videoS"], abs(edit["jumpMs"]), edit["uncertaintyS"]
+
+
 def test_a_cut_is_reported_as_a_cut():
     """The reported failure: a splice partway through an otherwise clean pair.
 
@@ -182,17 +196,18 @@ def test_a_cut_is_reported_as_a_cut():
     seconds out.
     """
     case = _case("local_cut")
-    result = analyze_pair(case["primary"], case["secondary"], window_s=6.0, window_count=6)
-    assert result.error is None, f"local_cut failed: {result.error}"
-    assert result.is_likely_cut, (
-        f"a {case['cut_magnitude_ms']:.0f}ms splice was not flagged "
-        f"(delay={result.delay_ms:.1f}ms, confidence={result.confidence:.3f})"
-    )
-    assert result.cut is not None
-    assert abs(result.cut.magnitude_ms - case["cut_magnitude_ms"]) < 20.0, (
-        f"jump measured {result.cut.magnitude_ms:.1f}ms, truth "
-        f"{case['cut_magnitude_ms']:.1f}ms"
-    )
+    # By the survey alone, and with the whole timeline laid as well.
+    for timeline in (False, True):
+        result = analyze_pair(case["primary"], case["secondary"], window_s=6.0, window_count=6, timeline=timeline)
+        assert result.error is None, f"local_cut failed: {result.error}"
+        assert result.is_likely_cut, (
+            f"a {case['cut_magnitude_ms']:.0f}ms splice was not flagged "
+            f"(delay={result.delay_ms:.1f}ms, confidence={result.confidence:.3f})"
+        )
+        _position, magnitude, _uncertainty = _reported_cut(result)
+        assert abs(magnitude - case["cut_magnitude_ms"]) < 20.0, (
+            f"jump measured {magnitude:.1f}ms, truth {case['cut_magnitude_ms']:.1f}ms (timeline={timeline})"
+        )
 
 
 def test_the_delay_reported_for_a_cut_file_is_the_one_before_the_cut():
@@ -217,29 +232,33 @@ def test_the_delay_reported_for_a_cut_file_is_the_one_before_the_cut():
 def test_the_cut_is_located_and_not_merely_flagged():
     """"Somewhere in this file" is not something a user can act on."""
     case = _case("local_cut")
-    result = analyze_pair(case["primary"], case["secondary"], window_s=6.0, window_count=6)
-    assert result.cut is not None
     truth = case["cut_position_s"]
-    assert abs(result.cut.position_s - truth) <= result.cut.uncertainty_s + 1.0, (
-        f"cut placed at {result.cut.position_s:.1f}s +-{result.cut.uncertainty_s:.1f}s, "
-        f"truth {truth:.1f}s"
-    )
-    assert result.cut.uncertainty_s < 6.0, (
-        f"probing narrowed the cut to +-{result.cut.uncertainty_s:.1f}s, which is "
-        "no better than the windows that straddled it"
-    )
+    for timeline in (False, True):
+        result = analyze_pair(case["primary"], case["secondary"], window_s=6.0, window_count=6, timeline=timeline)
+        position, _magnitude, uncertainty = _reported_cut(result)
+        assert abs(position - truth) <= uncertainty + 1.0, (
+            f"cut placed at {position:.1f}s +-{uncertainty:.1f}s, truth {truth:.1f}s (timeline={timeline})"
+        )
+        assert uncertainty < 6.0, (
+            f"probing narrowed the cut to +-{uncertainty:.1f}s, which is "
+            "no better than the windows that straddled it"
+        )
+    # Laid along the whole timeline, it is placed where it is.
+    assert result.method == "timeline" and abs(position - truth) < 0.05, f"{result.method}: {position:.3f}s"
 
 
 def test_a_one_frame_cut_is_not_too_small_to_see():
     """The smallest splice that can exist in a video file."""
     case = _case("minor_cut")
-    result = analyze_pair(case["primary"], case["secondary"], window_s=6.0, window_count=6)
-    assert result.error is None, f"minor_cut failed: {result.error}"
-    assert result.is_likely_cut, (
-        f"a {case['cut_magnitude_ms']:.1f}ms cut was missed; delay reported as "
-        f"{result.delay_ms:.1f}ms"
-    )
-    assert abs(result.cut.magnitude_ms - case["cut_magnitude_ms"]) < 5.0
+    for timeline in (False, True):
+        result = analyze_pair(case["primary"], case["secondary"], window_s=6.0, window_count=6, timeline=timeline)
+        assert result.error is None, f"minor_cut failed: {result.error}"
+        assert result.is_likely_cut, (
+            f"a {case['cut_magnitude_ms']:.1f}ms cut was missed; delay reported as "
+            f"{result.delay_ms:.1f}ms"
+        )
+        _position, magnitude, _uncertainty = _reported_cut(result)
+        assert abs(magnitude - case["cut_magnitude_ms"]) < 5.0, f"{magnitude:.2f}ms (timeline={timeline})"
 
 
 def test_a_cut_is_never_offered_a_resampling_fix():
@@ -1146,3 +1165,268 @@ def test_windows_that_scatter_are_not_passed_as_a_measurement():
     steady.agreeing_windows = 6
     _guard_scattered_survey(steady)
     assert steady.confidence == 0.85 and not steady.warnings
+
+
+def test_cuts_of_a_second_or_two_are_minor_and_a_scene_is_not():
+    """Black between scenes that one master holds and the other does not is a
+    minor cut: more than a slip, since the delay no longer holds after it,
+    and small enough that cutting or padding the dub there mends the file."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from audiosync.analyze import MINOR_CUT_MAX_S, PairResult  # noqa: PLC0415
+    from audiosync.segments import Step  # noqa: PLC0415
+
+    def pair(cut=None, levels=2, edits=(), gaps=()):
+        result = PairResult("video.mkv", "dub.ac3", primary_fps=23.976, edits=list(edits), gaps=list(gaps))
+        if cut is not None:
+            result.cut = Step(before_ms=10.0, after_ms=10.0 + cut, split_position_s=600.0, earliest_s=590.0,
+                              latest_s=610.0, levels=levels)
+        return result
+
+    def edit(size_s, kind="missing"):
+        sign = -1.0 if kind == "missing" else 1.0
+        return {"kind": kind, "jumpMs": sign * size_s * 1000.0, "offsetBeforeMs": 0.0,
+                "offsetAfterMs": sign * size_s * 1000.0, "videoS": 600.0, "uncertaintyS": 0.0,
+                "missingS": size_s if kind != "extra" else 0.0, "extraS": size_s if kind == "extra" else 0.0}
+
+    half, one = pair(edits=[edit(0.5)]), pair(edits=[edit(0.5), edit(1.0, "extra"), edit(1.0)])
+    assert half.is_minor_cuts and one.is_minor_cuts
+    assert one.to_dict()["cutCount"] == 3 and abs(one.to_dict()["largestCutMs"] - 1000.0) < 1e-6
+    assert one.to_dict()["isMinorCuts"] and one.to_dict()["minorCutLimitMs"] == MINOR_CUT_MAX_S * 1000.0
+    assert pair(cut=-500.0).is_minor_cuts, "the survey's one step is sized too"
+    assert pair(edits=[edit(48 * 1001 / 24000)]).is_minor_cuts, "two seconds of black at 23.976 fps is 2.002 s"
+
+    assert not pair(edits=[edit(0.5), edit(MINOR_CUT_MAX_S + 0.5)]).is_minor_cuts, "one scene among them is a different cut"
+    assert not pair(edits=[edit(0.03)]).is_minor_cuts, "a slip needs nothing done, so it is not a cut to mend"
+    assert not pair(edits=[edit(0.5, "replaced")]).is_minor_cuts, "a replaced scene is other material, however short"
+    assert not pair(edits=[edit(0.5)], gaps=[{"reason": "unmatched"}]).is_minor_cuts
+    assert pair(edits=[edit(0.5)], gaps=[{"reason": "tail"}]).is_minor_cuts, "ending early is not a cut"
+    assert not pair(cut=-500.0, levels=4).is_minor_cuts, "the survey cannot size changes it only counted"
+    assert not pair().is_minor_cuts and pair().to_dict()["largestCutMs"] is None
+
+    converted = pair(edits=[edit(0.5)])
+    converted.rate_diagnosis = SimpleNamespace(is_rate_mismatch=True, is_likely_cut=False)
+    assert converted.is_rate_mismatch and not converted.is_minor_cuts, "another speed is never a minor cut"
+
+
+def test_reading_ahead_changes_how_long_a_pair_takes_and_nothing_else():
+    """The survey's reads are started together and waited for; measured with
+    every read made on the spot instead, a pair comes out the same to the
+    last digit, cut and all."""
+    import audiosync.analyze as analyze  # noqa: PLC0415
+
+    case = _case("local_cut")
+    options = dict(window_s=6.0, window_count=6, timeline=False)
+    ahead = analyze_pair(case["primary"], case["secondary"], **options)
+
+    original = analyze._Reads.ahead
+    analyze._Reads.ahead = lambda self, *read: None
+    try:
+        on_the_spot = analyze_pair(case["primary"], case["secondary"], **options)
+    finally:
+        analyze._Reads.ahead = original
+
+    assert ahead.cut is not None, "precondition: the case holds a cut"
+    assert [w.estimate.delay_ms for w in ahead.windows] == [w.estimate.delay_ms for w in on_the_spot.windows]
+    assert (ahead.delay_ms, ahead.delay_at_start_ms, ahead.confidence) == (
+        on_the_spot.delay_ms, on_the_spot.delay_at_start_ms, on_the_spot.confidence)
+    assert (ahead.cut.position_s, ahead.cut.magnitude_ms) == (on_the_spot.cut.position_s, on_the_spot.cut.magnitude_ms)
+
+
+def test_a_read_that_was_started_is_the_read_made_on_the_spot():
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import soundfile as sf  # noqa: PLC0415
+
+    from audiosync.analyze import _Reads  # noqa: PLC0415
+    from audiosync.media import load_audio  # noqa: PLC0415
+
+    sr = 16000
+    root = tempfile.mkdtemp(prefix="audiosync-reads-")
+    try:
+        video, dub = os.path.join(root, "video.wav"), os.path.join(root, "dub.wav")
+        sf.write(video, _speechlike(30.0, sr, seed=31), sr)
+        sf.write(dub, _speechlike(30.0, sr, seed=32), sr)
+        reads = _Reads(video, dub, 0, 0, None)
+        reads.ahead("primary", sr, 4.0, 6.0)
+        reads.ahead("secondary", sr, 2.0, 10.0)
+        for which, path, offset, duration in (("primary", video, 4.0, 6.0), ("secondary", dub, 2.0, 10.0)):
+            direct = load_audio(path, sr, duration=duration, offset=offset, channels=2)
+            assert np.array_equal(reads.take(which, sr, offset, duration), direct), which
+        # The video's window is kept for the next measurement of it; one never
+        # started is read when asked for.
+        assert np.array_equal(reads.take("primary", sr, 4.0, 6.0), load_audio(video, sr, duration=6.0, offset=4.0, channels=2))
+        assert np.array_equal(reads.take("secondary", sr, 12.0, 5.0), load_audio(dub, sr, duration=5.0, offset=12.0, channels=2))
+        reads.close()
+        reads.ahead("primary", sr, 9.0, 6.0)
+        assert not reads._started, "nothing is started once the survey is done"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_a_pair_nothing_was_found_for_is_searched_wider_by_the_engine_itself():
+    """A dub 20 s late is outside a 5 s search. Asked to, the engine searches
+    it again further out and finds it, so every app that asks the same way
+    gets the delay; not asked, or asked for no more than it searched, it
+    reports what the first search did."""
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import soundfile as sf  # noqa: PLC0415
+
+    sr = 16000
+    signal = _speechlike(240.0, sr, seed=41)
+    late = np.concatenate([np.zeros(int(20.0 * sr), dtype=np.float32), signal])[: len(signal)]
+    root = tempfile.mkdtemp(prefix="audiosync-wide-")
+    try:
+        primary, secondary = os.path.join(root, "video.wav"), os.path.join(root, "dub.wav")
+        sf.write(primary, signal, sr)
+        sf.write(secondary, late, sr)
+        options = dict(window_s=15.0, window_count=4, max_offset_ms=5000.0, timeline=False)
+        narrow = analyze_pair(primary, secondary, **options)
+        assert not narrow.placed and not narrow.searched_wide
+
+        marks = []
+        wide = analyze_pair(primary, secondary, wide_ms=60000.0, progress=marks.append, **options)
+        assert wide.placed and wide.searched_wide and wide.to_dict()["searchedWide"]
+        assert abs(wide.delay_ms - 20000.0) < 1.0, wide.delay_ms
+        assert any("searched over 60 s" in w for w in wide.warnings), wide.warnings
+        assert marks[-1] == 100 and marks.count(100) == 1, "the bar reaches the end once"
+
+        same = analyze_pair(primary, secondary, wide_ms=5000.0, **options)
+        assert not same.placed and not same.searched_wide
+
+        # A pair the first search placed is never searched again.
+        near = analyze_pair(primary, primary, wide_ms=60000.0, **options)
+        assert near.placed and not near.searched_wide and abs(near.delay_ms) < 0.5
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_a_dub_far_off_is_found_before_the_whole_timeline_is_read():
+    """A dub 20 s late is outside a 5 s search, so no window of the survey
+    finds it. One long window says where it is and the pair is measured there
+    like any other: the answer in seconds, and the same one the whole timeline
+    gave. A far-off dub that is also cut is not settled by a long window, and
+    is still laid along its timeline."""
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import soundfile as sf  # noqa: PLC0415
+
+    import audiosync.analyze as engine  # noqa: PLC0415
+
+    sr = 16000
+    signal = _speechlike(240.0, sr, seed=43)
+    # A dub with twenty seconds of its own before the film starts.
+    late = np.concatenate([0.01 * _speechlike(20.0, sr, seed=44), signal]).astype(np.float32)
+    # The same dub with eight seconds taken out half way.
+    cut_at = int(120.0 * sr)
+    late_and_cut = np.concatenate([late[:cut_at], late[cut_at + int(8.0 * sr):]])
+    root = tempfile.mkdtemp(prefix="audiosync-far-")
+    read_whole = []
+    measure_timeline = engine._measure_timeline
+
+    def spy(*args, **kwargs):
+        read_whole.append(args[2])
+        return measure_timeline(*args, **kwargs)
+
+    engine._measure_timeline = spy
+    try:
+        primary, far, far_cut = (os.path.join(root, name) for name in ("video.wav", "far.wav", "far_cut.wav"))
+        sf.write(primary, signal, sr)
+        sf.write(far, late, sr)
+        sf.write(far_cut, late_and_cut, sr)
+        options = dict(window_s=15.0, window_count=4, max_offset_ms=5000.0, timeline=True)
+
+        marks = []
+        found = analyze_pair(primary, far, wide_ms=60000.0, progress=marks.append, **options)
+        assert found.placed and found.searched_wide, found.error
+        assert abs(found.delay_ms - 20000.0) < 1.0, found.delay_ms
+        assert found.method == "survey" and not found.is_likely_cut, found.method
+        assert len(found.windows) == 4, "measured by the survey's own windows, not the long one"
+        assert read_whole == [], "the whole timeline was not read for it"
+        assert any("searched over 60 s" in w for w in found.warnings), found.warnings
+        assert marks == sorted(marks) and marks[-1] == 100 and marks.count(100) == 1, marks
+
+        # Without the wider search the timeline is what finds it, at the same place.
+        slow = analyze_pair(primary, far, **options)
+        assert read_whole == [far] and slow.placed and not slow.searched_wide
+        assert abs(slow.delay_at_start_ms - found.delay_ms) < 2.0, (slow.delay_at_start_ms, found.delay_ms)
+
+        del read_whole[:]
+        cut = analyze_pair(primary, far_cut, wide_ms=60000.0, **options)
+        assert read_whole == [far_cut], "a cut is the timeline's to lay out"
+        assert cut.is_likely_cut and abs(cut.delay_at_start_ms - 20000.0) < 5.0, (cut.is_likely_cut, cut.delay_at_start_ms)
+    finally:
+        engine._measure_timeline = measure_timeline
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_windows_put_where_the_dub_has_no_audio_are_measured_again_where_it_has():
+    """A dub that starts 50 s into the video leaves the survey's first window
+    with nothing to find. The windows that found it agree, so the pair is
+    measured again with every window inside the dub and is one clean delay,
+    without the whole timeline being read. A window that found nothing where
+    the dub does have audio is still the timeline's to explain."""
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import soundfile as sf  # noqa: PLC0415
+
+    import audiosync.analyze as engine  # noqa: PLC0415
+    from audiosync.analyze import _agreed_past_absent_windows  # noqa: PLC0415
+
+    sr = 16000
+    signal = _speechlike(300.0, sr, seed=47)
+    recap_s = 50.0
+    without_recap = signal[int(recap_s * sr):]
+    # The same dub with a stretch of other audio where a scene was replaced.
+    replaced = without_recap.copy()
+    replaced[int(80.0 * sr):int(115.0 * sr)] = _speechlike(35.0, sr, seed=48)
+    root = tempfile.mkdtemp(prefix="audiosync-absent-")
+    read_whole = []
+    measure_timeline = engine._measure_timeline
+
+    def spy(*args, **kwargs):
+        read_whole.append(args[2])
+        return measure_timeline(*args, **kwargs)
+
+    engine._measure_timeline = spy
+    try:
+        primary, dub, other = (os.path.join(root, name) for name in ("video.wav", "dub.wav", "replaced.wav"))
+        sf.write(primary, signal, sr)
+        sf.write(dub, without_recap, sr)
+        sf.write(other, replaced, sr)
+        options = dict(window_s=20.0, window_count=6, max_offset_ms=60000.0, timeline=True)
+
+        survey = engine._analyze(primary, dub, **dict(options, timeline=False))
+        assert not survey.windows[0].usable and all(w.usable for w in survey.windows[1:]), [
+            w.usable for w in survey.windows
+        ]
+        assert abs(_agreed_past_absent_windows(survey) + recap_s * 1000.0) < 1.0
+
+        marks = []
+        found = analyze_pair(primary, dub, progress=marks.append, **options)
+        assert read_whole == [], "the whole timeline was not read for it"
+        assert found.method == "survey" and found.placed and not found.is_likely_cut
+        assert abs(found.delay_ms + recap_s * 1000.0) < 1.0, found.delay_ms
+        assert len(found.windows) == 6 and all(w.usable for w in found.windows)
+        assert all(w.position_s >= recap_s for w in found.windows), [w.position_s for w in found.windows]
+        assert any("no audio for the first 50 s" in w for w in found.warnings), found.warnings
+        assert marks == sorted(marks) and marks[-1] == 100 and marks.count(100) == 1, marks
+
+        # A window inside the dub that found nothing excuses nothing.
+        partly = engine._analyze(primary, other, **dict(options, timeline=False))
+        assert _agreed_past_absent_windows(partly) is None, [w.usable for w in partly.windows]
+        analyze_pair(primary, other, **options)
+        assert read_whole == [other]
+    finally:
+        engine._measure_timeline = measure_timeline
+        shutil.rmtree(root, ignore_errors=True)
+

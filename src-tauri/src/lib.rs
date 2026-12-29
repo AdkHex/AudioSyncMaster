@@ -109,6 +109,16 @@ pub struct SyncResult {
     /// missing while Python emitted it and TypeScript expected it.
     #[serde(default)]
     pub rate_diagnosis: Option<Value>,
+    /// Everything else the engine sent, passed through untouched.
+    ///
+    /// The fields above are the ones the host reads. The rest belong to the
+    /// engine and the interface -- where a cut is and how big, whether its
+    /// cuts are minor, the timeline's edits and gaps, the notes -- and
+    /// declaring each here a third time is how they went missing: the cut's
+    /// position was measured and never shown. Whatever is not declared is
+    /// kept under its own name and sent on as it came.
+    #[serde(flatten)]
+    pub more: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -1562,6 +1572,40 @@ mod tests {
         // And it must still be there once re-serialized for the frontend.
         let out = serde_json::to_value(&result).expect("should serialize");
         assert_eq!(out["rateDiagnosis"]["targetFps"], 23.976023976023978);
+    }
+
+    /// A field the host does not declare reaches the interface as the engine
+    /// sent it, beside the ones it does.
+    #[test]
+    fn undeclared_engine_fields_are_passed_through() {
+        let payload = serde_json::json!({
+            "videoFile": "a.mkv",
+            "audioFile": "b.eac3",
+            "delayMs": 1000.0,
+            "isLikelyCut": true,
+            "isMinorCuts": true,
+            "cutCount": 2,
+            "largestCutMs": 500.0,
+            "cutPositionS": 612.25,
+            "searchedWide": false,
+            "warnings": ["check the start"],
+            "edits": [{ "videoS": 612.25, "jumpMs": -500.0 }]
+        });
+
+        let result: SyncResult = serde_json::from_value(payload).expect("should deserialize");
+        assert_eq!(result.delay_ms, Some(1000.0));
+        assert_eq!(result.is_likely_cut, Some(true));
+
+        let out = serde_json::to_value(&result).expect("should serialize");
+        assert_eq!(out["delayMs"], 1000.0);
+        assert_eq!(out["isLikelyCut"], true);
+        assert_eq!(out["isMinorCuts"], true);
+        assert_eq!(out["cutCount"], 2);
+        assert_eq!(out["largestCutMs"], 500.0);
+        assert_eq!(out["cutPositionS"], 612.25);
+        assert_eq!(out["searchedWide"], false);
+        assert_eq!(out["warnings"][0], "check the start");
+        assert_eq!(out["edits"][0]["jumpMs"], -500.0);
     }
 
     /// A result with no diagnosis is normal, not an error.

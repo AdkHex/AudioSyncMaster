@@ -180,7 +180,7 @@ function Body({
           <Row h="Cut check" d="Find where a scene was cut.">
             <Toggle name="Cut check" on={settings.cutCheck} onChange={(cutCheck) => set({ cutCheck })} />
           </Row>
-          <Row h="Whole-timeline check" d="Lists every cut and gap. Slower.">
+          <Row h="Whole-timeline check" d="For a pair that is not one clean delay: lists every cut and gap.">
             <Toggle name="Whole-timeline check" on={settings.timelineCheck} onChange={(timelineCheck) => set({ timelineCheck })} />
           </Row>
           <Row h="Frame-rate check" d="Tries 25 ↔ 23.976 and the other standard rates.">

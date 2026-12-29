@@ -173,12 +173,23 @@ describe("settings", () => {
     expect(loaded.maxWorkers).toBeLessThanOrEqual(16);
   });
 
-  it("leaves the cut and whole-timeline checks off for settings saved before they existed", () => {
-    localStorage.setItem("audiosync.settings.v2", JSON.stringify({ windowSeconds: 90 }));
+  it("turns the cut and whole-timeline checks on for settings saved while they were off by default", () => {
+    // Saved before the checks existed, and saved with the old default in it.
+    for (const saved of [{ windowSeconds: 90 }, { windowSeconds: 90, cutCheck: false, timelineCheck: false }]) {
+      localStorage.setItem("audiosync.settings.v2", JSON.stringify(saved));
+      const loaded = loadSettings();
+      expect(loaded.cutCheck).toBe(true);
+      expect(loaded.timelineCheck).toBe(true);
+      expect(loaded.rateCheck).toBe(true);
+      expect(loaded.windowSeconds).toBe(90);
+    }
+  });
+
+  it("keeps a check turned off since they came on by default", () => {
+    saveSettings({ ...loadSettings(), cutCheck: false, timelineCheck: false });
     const loaded = loadSettings();
     expect(loaded.cutCheck).toBe(false);
     expect(loaded.timelineCheck).toBe(false);
-    expect(loaded.rateCheck).toBe(true);
   });
 
   it("ignores non-numeric values", () => {

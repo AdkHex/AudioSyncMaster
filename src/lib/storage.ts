@@ -7,6 +7,7 @@
 
 import {
   DEFAULT_SETTINGS,
+  DELAY_CHECKS,
   DUB_RATES,
   type AppSettings,
   type HistoryEntry,
@@ -132,7 +133,11 @@ export function formatHistoryDate(value: string): string {
 
 export function loadSettings(): AppSettings {
   const stored = readJson<Partial<AppSettings>>(SETTINGS_KEY, {});
-  const merged = { ...DEFAULT_SETTINGS, ...stored };
+  // The cut and whole-timeline checks were off by default and are on now. A
+  // file saved before then holds "off" only because that was the default, so
+  // it takes the new one, once; saved since, the choice in it is the user's.
+  const checks = stored.delayChecks === DELAY_CHECKS ? {} : { cutCheck: DEFAULT_SETTINGS.cutCheck, timelineCheck: DEFAULT_SETTINGS.timelineCheck };
+  const merged = { ...DEFAULT_SETTINGS, ...stored, ...checks, delayChecks: DELAY_CHECKS };
   return {
     ...merged,
     // Clamp anything a hand-edited or stale payload might contain.

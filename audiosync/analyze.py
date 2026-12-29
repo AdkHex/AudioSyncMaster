@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import math
 import os
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -49,10 +51,128 @@ from .framerate import (
     speed_candidates,
     speed_ratio_for,
 )
-from .media import Cancelled, CancellationToken, MediaError, load_audio, probe
+from .media import Cancelled, CancellationToken, MediaError, load_audio, probe, track_lead_s
 from .segments import Step, find_step
 
 ANALYSIS_SR = 16000
+
+# How many FFmpeg reads may run ahead of the survey, across every pair being
+# measured. A survey is a dozen short decodes and used to wait for each in
+# turn, which was three quarters of what a pair took. Started together they
+# take as long as the slowest one. The survey still measures its windows in
+# order, from the same reads, so this decides how long a pair takes and never
+# what it measures.
+READ_AHEAD = max(2, min(8, os.cpu_count() or 2))
+
+_readers: Optional[ThreadPoolExecutor] = None
+_readers_lock = threading.Lock()
+
+
+def _reader_pool() -> ThreadPoolExecutor:
+    global _readers
+    with _readers_lock:
+        if _readers is None:
+            _readers = ThreadPoolExecutor(max_workers=READ_AHEAD, thread_name_prefix="audiosync-read")
+        return _readers
+
+
+class _Reads:
+    """One pair's decodes, started before the survey asks for them.
+
+    ``ahead`` starts a read in the background and ``take`` hands it over,
+    waiting if it is still running and decoding on the spot if it was never
+    started or has not begun -- so a busy pool can make a read no later than
+    it would have been. A read is named by exactly what FFmpeg is asked for,
+    so what ``take`` returns is what a decode on the spot would have.
+
+    The video's windows are kept until the survey ends: a window is measured
+    again whenever its first search does not settle it, and again at every
+    speed that is tried. The dub's are handed over once.
+    """
+
+    def __init__(
+        self,
+        primary_path: str,
+        secondary_path: str,
+        primary_track: int,
+        secondary_track: int,
+        token: Optional[CancellationToken],
+    ) -> None:
+        self._files = {
+            "primary": (primary_path, primary_track),
+            "secondary": (secondary_path, secondary_track),
+        }
+        self._token = token
+        self._lock = threading.Lock()
+        self._started: Dict[tuple, Future] = {}
+        self._closed = False
+
+    @staticmethod
+    def _key(which: str, rate: int, offset: float, duration: float) -> tuple:
+        return which, int(rate), round(float(offset), 6), round(float(duration), 6)
+
+    def _decode(self, which: str, rate: int, offset: float, duration: float) -> np.ndarray:
+        path, track = self._files[which]
+        return load_audio(path, rate, duration=duration, offset=offset, token=self._token, track=track, channels=2)
+
+    def ahead(self, which: str, rate: int, offset: float, duration: float) -> None:
+        """Start this read now, unless it already was."""
+        key = self._key(which, rate, offset, duration)
+        with self._lock:
+            if self._closed or key in self._started:
+                return
+            self._started[key] = _reader_pool().submit(self._decode, which, rate, offset, duration)
+
+    def take(self, which: str, rate: int, offset: float, duration: float) -> np.ndarray:
+        key = self._key(which, rate, offset, duration)
+        keep = which == "primary"
+        with self._lock:
+            future = self._started.get(key) if keep else self._started.pop(key, None)
+        # Not begun yet means the pool is busy with other reads: do it here.
+        if future is not None and not future.cancel():
+            return future.result()
+        samples = self._decode(which, rate, offset, duration)
+        if keep:
+            done: Future = Future()
+            done.set_result(samples)
+            with self._lock:
+                if not self._closed:
+                    self._started[key] = done
+        return samples
+
+    def forget_dub(self, keep: Tuple[tuple, ...] = ()) -> None:
+        """Drop the dub reads started on a guess that did not hold."""
+        with self._lock:
+            stale = [key for key in self._started if key[0] == "secondary" and key not in keep]
+            futures = [self._started.pop(key) for key in stale]
+        for future in futures:
+            future.cancel()
+
+    def warm(self) -> Callable[[], None]:
+        """Have each file's first packet looked up while the files are probed.
+
+        Every read needs it and the first used to wait for it; with the reads
+        started together each would look it up for itself. Returns a call
+        that waits for the lookups, to make before the first read.
+        """
+        lookups = [_reader_pool().submit(track_lead_s, path, track) for path, track in self._files.values()]
+
+        def wait() -> None:
+            for lookup in lookups:
+                # Not begun is not worth waiting for: the first read does it.
+                if not lookup.cancel():
+                    lookup.exception()
+
+        return wait
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            futures = list(self._started.values())
+            self._started.clear()
+        for future in futures:
+            future.cancel()
+
 
 # Drift beyond this is a real speed mismatch (e.g. PAL 25fps vs 23.976fps),
 # not measurement noise. 0.05 ms/s over an hour is 180 ms of accumulated skew.
@@ -194,6 +314,31 @@ SLIP_FALLBACK_MS = 45.0
 # early, or is silent there. A span it covers with other material, or matched
 # nothing in, is a difference in the cut.
 SLIP_TOLERATED_GAPS = frozenset({"head", "tail", "silent"})
+
+# The largest cut that is still a minor one: a second or two of black between
+# scenes, or at an act break, that one master holds and the other does not.
+# Past a slip the delay no longer holds after it, so something has to be done
+# to the track -- but all that is missing or extra is silence over black, and
+# cutting the dub there or padding it mends the file end to end. Longer than
+# this and what differs is picture with sound: a scene, which is a different
+# cut of the film. Two seconds of black, with room over: 48 frames at 23.976
+# fps are 2.002 s on the clock and a cut is sized to a few milliseconds, so a
+# limit of exactly two called a two-second gap a scene.
+MINOR_CUT_MAX_S = 2.05
+
+# How far a pair nothing was found for is searched before it is given up on:
+# a dub with a five-minute recap or logo reel the video lacks sits outside any
+# search a survey can afford, and inside this one.
+WIDE_SEARCH_MS = 300000.0
+
+# Below this a match is noise, not a measurement, and is searched for again.
+PLACED_MIN_CONFIDENCE = 0.5
+
+# A window with less than this much of itself inside the dub fell where the
+# dub has no audio -- before it starts or after it ends -- and finding nothing
+# there says nothing about the pair. With more, the window had enough to match
+# and did not, which is the timeline's to explain.
+ABSENT_SHARE = 1.0 / 3.0
 
 # Where the survey's progress ends and the timeline's begins, when it may run.
 TIMELINE_PROGRESS_FROM = 60
@@ -362,6 +507,51 @@ class PairResult:
     is what a coincidence had to land inside (see ``_agreement_confidence``)."""
     agreeing_windows: int = 0
     """How many windows sit within AGREEMENT_MS of what the file is doing."""
+    searched_wide: bool = False
+    """Whether the pair was searched again over WIDE_SEARCH_MS because the
+    first search placed nothing, whichever of the two this result is."""
+
+    @property
+    def placed(self) -> bool:
+        """Whether there is a delay here to use: one was measured, and on more
+        than noise."""
+        delay = self.delay_at_start_ms if self.delay_at_start_ms is not None else self.delay_ms
+        return self.error is None and delay is not None and not (
+            math.isfinite(self.confidence) and self.confidence < PLACED_MIN_CONFIDENCE
+        )
+
+    @property
+    def cut_sizes_ms(self) -> List[float]:
+        """How much each cut takes out or puts in: the timeline's edits where
+        the pair was laid along it, the survey's one step otherwise."""
+        if self.edits:
+            return [
+                max(1000.0 * (edit.get("missingS") or 0.0), 1000.0 * (edit.get("extraS") or 0.0), abs(edit.get("jumpMs") or 0.0))
+                for edit in self.edits
+            ]
+        if self.cut is not None:
+            return [abs(self.cut.magnitude_ms)]
+        return []
+
+    @property
+    def is_minor_cuts(self) -> bool:
+        """Whether what separates the two files is small cuts and nothing else.
+
+        More than a slip, which needs nothing done, and no more than
+        MINOR_CUT_MAX_S each. Never with a frame-rate difference, a scene the
+        dub replaced, a stretch it matched nothing in, or -- from the survey
+        alone -- more changes than the one step it can size.
+        """
+        if not self.is_likely_cut or self.is_rate_mismatch or self.is_minor_slip:
+            return False
+        if any(gap.get("reason") not in SLIP_TOLERATED_GAPS for gap in self.gaps):
+            return False
+        if any(edit.get("kind") == "replaced" for edit in self.edits):
+            return False
+        if not self.edits and self.cut is not None and self.cut.levels > 2:
+            return False
+        sizes = self.cut_sizes_ms
+        return bool(sizes) and max(sizes) <= MINOR_CUT_MAX_S * 1000.0
 
     @property
     def slip_limit_ms(self) -> float:
@@ -463,6 +653,11 @@ class PairResult:
             "isLikelyCut": self.is_likely_cut,
             "isMinorSlip": self.is_minor_slip,
             "slipLimitMs": self.slip_limit_ms,
+            "isMinorCuts": self.is_minor_cuts,
+            "minorCutLimitMs": MINOR_CUT_MAX_S * 1000.0,
+            "cutCount": len(self.cut_sizes_ms),
+            "largestCutMs": max(self.cut_sizes_ms) if self.cut_sizes_ms else None,
+            "searchedWide": self.searched_wide,
             "cutPositionS": self.cut.position_s if self.cut else (self.edits[0]["videoS"] if self.edits else None),
             "cutUncertaintyS": self.cut.uncertainty_s if self.cut else (self.edits[0]["uncertaintyS"] if self.edits else None),
             "cutMagnitudeMs": self.cut.magnitude_ms if self.cut else (self.edits[0]["jumpMs"] if self.edits else None),
@@ -528,8 +723,147 @@ def analyze_pair(
     timeline: bool = True,
     find_cuts: bool = True,
     find_speed: bool = True,
+    wide_ms: Optional[float] = None,
 ) -> PairResult:
     """Measure the offset between two media files.
+
+    The survey; the whole timeline where the survey is not clean; and --
+    given ``wide_ms`` -- a wider search for a pair nothing was found for.
+    Every caller that asks the same way gets the same answer, so two apps
+    measuring one pair cannot disagree by which of the steps they ran.
+
+    Args:
+        wide_ms: how far to look for a dub nothing was found of. Where too
+            few windows of the survey found it, one long window is asked where
+            it is before the timeline is read (see ``elsewhere``), and the
+            pair is measured again around what that says; a pair still not
+            placed after the timeline is surveyed over the whole of
+            ``wide_ms``. A result reached either way is marked
+            ``searched_wide``, as is the first when nothing was found further
+            out either. None, or no more than ``max_offset_ms``, does not
+            search again.
+        (the rest are ``_analyze``'s)
+    """
+    options = dict(
+        window_s=window_s, window_count=window_count, token=token, primary_track=primary_track,
+        secondary_track=secondary_track, cut_probes=cut_probes, find_cuts=find_cuts, find_speed=find_speed,
+    )
+    again = bool(wide_ms) and wide_ms > max_offset_ms and not prefer_fast
+    # Held short of the end while a wider search may follow, and never taken
+    # back by a pass that starts over.
+    ceiling = 90 if again else 100
+    reached = [-1]
+
+    def bar(percent: int) -> None:
+        percent = min(int(percent), ceiling)
+        if progress and percent > reached[0]:
+            reached[0] = percent
+            progress(percent)
+
+    def again_at(offset_ms: float) -> PairResult:
+        """The pair measured where the dub is now known to sit, like any other:
+        by the survey, its windows where the dub has audio, and by the timeline
+        after it if that is not clean."""
+        return _analyze(
+            primary_path, secondary_path, prefer_fast=False, timeline=timeline, progress=bar, expect_ms=offset_ms,
+            max_offset_ms=max(max_offset_ms, abs(offset_ms) + FAST_VERIFY_MARGIN_S * 1000.0), **options,
+        )
+
+    def found_wide(result: PairResult) -> PairResult:
+        result.searched_wide = True
+        if result.placed:
+            result.warnings.append(
+                f"Nothing was found within {max_offset_ms / 1000.0:.0f} s, so the pair was searched over "
+                f"{wide_ms / 1000.0:.0f} s and found there. A delay this large usually means one file has a recap, "
+                "a logo or an intro the other lacks: check the start."
+            )
+        return result
+
+    tried_fast = [False]
+
+    def elsewhere(survey: PairResult) -> Optional[PairResult]:
+        """A survey that is not clean only for where its windows were put,
+        measured again where the dub is, before the whole timeline is read.
+
+        A dub without the video's recap starts a minute or more into it. The
+        windows before that have nothing to find, and past the search range
+        none of them has: either way the survey is not one clean delay, and
+        the timeline reads both files end to end to say what a few seconds
+        can. Where the windows that did find the dub agree and the rest fell
+        outside it, the offset is theirs; where too few found anything, one
+        long window is asked for it. That is only where to look: the pair is
+        then measured there like any other. Anything else is left to the
+        timeline, as it always was.
+        """
+        known = _agreed_past_absent_windows(survey)
+        if known is not None:
+            there = again_at(known)
+            if there.placed:
+                there.warnings.append(_absent_note(survey, known))
+            return there
+        if not again or not survey.windows or sum(1 for w in survey.windows if w.usable) >= MIN_USABLE_WINDOWS:
+            return None
+        if not survey.primary_duration_s or not survey.secondary_duration_s:
+            return None
+        tried_fast[0] = True
+        try:
+            located = _fast_pair(
+                primary_path, secondary_path, survey.primary_duration_s, survey.secondary_duration_s,
+                wide_ms, token, primary_track, secondary_track, window_s,
+            )
+        except MediaError:
+            return None
+        if located is None:
+            return None
+        offset_ms = located[1][0].estimate.delay_ms
+        if abs(offset_ms) + FAST_VERIFY_MARGIN_S * 1000.0 <= max_offset_ms:
+            return None
+        return found_wide(again_at(offset_ms))
+
+    first = _analyze(
+        primary_path, secondary_path, max_offset_ms=max_offset_ms, prefer_fast=prefer_fast, timeline=timeline,
+        progress=bar, otherwise=elsewhere, **options,
+    )
+    if not again:
+        return first
+    if first.placed or (token and token.cancelled):
+        if progress:
+            progress(100)
+        return first
+    # Nothing placed it: the survey itself over the whole range, which is the
+    # slow way and the last one. The long window is not asked twice.
+    wide = _analyze(
+        primary_path, secondary_path, max_offset_ms=wide_ms, prefer_fast=not tried_fast[0], timeline=False,
+        progress=bar, **options,
+    )
+    result = wide if wide.placed else first
+    if result is wide or not result.searched_wide:
+        found_wide(result)
+    if progress:
+        progress(100)
+    return result
+
+
+def _analyze(
+    primary_path: str,
+    secondary_path: str,
+    window_s: float = 45.0,
+    window_count: int = 6,
+    max_offset_ms: float = 60000.0,
+    token: Optional[CancellationToken] = None,
+    progress: Optional[Callable[[int], None]] = None,
+    primary_track: int = 0,
+    secondary_track: int = 0,
+    cut_probes: int = 6,
+    prefer_fast: bool = False,
+    timeline: bool = True,
+    find_cuts: bool = True,
+    find_speed: bool = True,
+    otherwise: Optional[Callable[["PairResult"], Optional["PairResult"]]] = None,
+    expect_ms: Optional[float] = None,
+) -> PairResult:
+    """One pass over a pair: the survey, and the whole timeline after it
+    where the survey is not clean.
 
     Args:
         window_s: seconds of audio per measurement window.
@@ -556,6 +890,14 @@ def analyze_pair(
             what is said about a pair and never its delay.
         find_speed: when too few windows find the dub at its own speed, try
             the standard frame-rate conversions before giving up.
+        otherwise: asked, with the survey's result, when the survey is not
+            clean and before the timeline is read. What it returns is the
+            result instead; None goes on to the timeline.
+        expect_ms: where the dub is already known to sit, from a search made
+            before this one. The windows are then spread over the part of the
+            video the dub has audio for, and each is looked for beside that
+            offset first, as the windows after the first always are, and
+            given the full range only if it is not there.
     """
     result = PairResult(
         primary_path,
@@ -572,15 +914,24 @@ def analyze_pair(
         if progress:
             progress(max(0, min(100, int(percent * survey_share))))
 
+    reads = _Reads(primary_path, secondary_path, primary_track, secondary_track, token)
     try:
         report(0)
         if token:
             token.raise_if_cancelled()
 
         # One probe per file: duration and frame rate come from the same call,
-        # so identifying a rate mismatch later costs nothing extra.
-        primary_info = probe(primary_path, token)
-        secondary_info = probe(secondary_path, token)
+        # so identifying a rate mismatch later costs nothing extra. The two
+        # files are probed side by side; the video's failure is still the one
+        # reported when both fail.
+        looked_up = reads.warm()
+        probing = _reader_pool().submit(probe, secondary_path, token)
+        try:
+            primary_info = probe(primary_path, token)
+        except BaseException:
+            probing.cancel()
+            raise
+        secondary_info = probing.result()
         primary_duration = primary_info.duration
         secondary_duration = secondary_info.duration
         result.primary_duration_s = primary_duration
@@ -643,8 +994,17 @@ def analyze_pair(
             # difference is taken off it.
             speed = rate / ANALYSIS_SR
             span = min(primary_duration, secondary_duration * speed)
+            opens = 0.0
+            if expect_ms is not None and rate == ANALYSIS_SR:
+                # Told where the dub sits, the windows go where it has audio:
+                # one that starts a minute into the video has nothing for a
+                # window before that to find.
+                starts = max(0.0, -expect_ms / 1000.0)
+                ends = min(primary_duration, secondary_duration - expect_ms / 1000.0)
+                if ends - starts >= MIN_MEASURABLE_S:
+                    opens, span = starts, ends - starts
             length = min(window_s, max(5.0, span / 3.0))
-            spots = plan_windows(span, length, window_count)
+            spots = [opens + spot for spot in plan_windows(span, length, window_count)]
             measured = []
             searched = max_offset_ms
             # The offset the last window found, which the next one searches
@@ -655,12 +1015,38 @@ def analyze_pair(
             anchor = None
             anchored_at = None
             narrowing = max_offset_ms > NARROW_SEARCH_MS
+            if expect_ms is not None and rate == ANALYSIS_SR:
+                # Told where the dub sits: that stands in for the window that
+                # would have found it, from before the first one.
+                anchor, anchored_at = float(expect_ms), -length
             # A window measured through a speed change is often a weak one --
             # a dub sped up with its pitch kept peaks under MIN_PEAK_RATIO even
             # at the right speed -- and searched within NARROW_SEARCH_MS of the
             # windows before it, landing beside them is the evidence a strong
             # peak would otherwise have to be.
             narrow_bar = MIN_PEAK_RATIO if rate == ANALYSIS_SR else CORROBORATION_PEAK_RATIO
+            # Every window of the video is read now, side by side, and the
+            # dub's are once a window has said where the dub sits: a pair at
+            # one offset -- most of them -- then has each window's audio
+            # waiting for it. `guessed` is the offset those reads were made
+            # around, in envelope frames, and `settled` the last window's.
+            for position in spots:
+                reads.ahead("primary", ANALYSIS_SR, position, length)
+            guessed = settled = None
+
+            def read_dub_ahead(following: int, around_ms: float) -> None:
+                wanted = []
+                for position in spots[following:]:
+                    start, long = _dub_span(position, length, max_offset_ms, around_ms)
+                    if long > 0.0:
+                        wanted.append(("secondary", rate, start / speed, long / speed))
+                reads.forget_dub(keep=tuple(_Reads._key(*read) for read in wanted))
+                for read in wanted:
+                    reads.ahead(*read)
+
+            if anchor is not None and narrowing:
+                read_dub_ahead(0, anchor)
+                guessed = settled = _on_frame_grid(anchor)
             # Before any window has found the dub, the first is searched around
             # zero, where most pairs sit, and given the full range only if that
             # does not settle it. The full range reads the whole of it from the
@@ -680,7 +1066,7 @@ def analyze_pair(
                     narrow = _measure_window(
                         primary_path, secondary_path, position, length,
                         max_offset_ms, token, primary_track, secondary_track, rate,
-                        expect_ms=anchor, min_peak_ratio=bar,
+                        expect_ms=anchor, min_peak_ratio=bar, reads=reads,
                     )
                     if narrow.matched and (
                         narrow.confirmed
@@ -692,7 +1078,7 @@ def analyze_pair(
                     near = _measure_window(
                         primary_path, secondary_path, position, length,
                         max_offset_ms, token, primary_track, secondary_track, rate,
-                        expect_ms=0.0,
+                        expect_ms=0.0, reads=reads,
                     )
                     if near.matched and near.confirmed:
                         estimate = near
@@ -703,11 +1089,21 @@ def analyze_pair(
                 if estimate is None:
                     estimate = _measure_window(
                         primary_path, secondary_path, position, length,
-                        max_offset_ms, token, primary_track, secondary_track, rate,
+                        max_offset_ms, token, primary_track, secondary_track, rate, reads=reads,
                     )
                 if estimate.matched:
                     anchor = _compensated_ms(position, estimate.delay_ms, speed)
                     anchored_at = position
+                    if narrowing:
+                        # Read the dub for the windows to come where this one
+                        # found it -- unless the offset has just moved, by a
+                        # cut or a drift: a guess made then is a read wasted,
+                        # and of a dub inside a remux that is a lot to read.
+                        found = _on_frame_grid(anchor)
+                        if found != guessed and (settled is None or abs(found - settled) <= 1):
+                            read_dub_ahead(index + 1, anchor)
+                            guessed = found
+                        settled = found
                 measured.append(WindowResult(position, estimate))
                 report(progress_from + int((progress_to - progress_from) * (index + 1) / len(spots)))
 
@@ -726,17 +1122,19 @@ def analyze_pair(
                 ) > NARROW_AGREEMENT_MS:
                     measured[from_zero] = WindowResult(spots[from_zero], _measure_window(
                         primary_path, secondary_path, spots[from_zero], length,
-                        max_offset_ms, token, primary_track, secondary_track, rate,
+                        max_offset_ms, token, primary_track, secondary_track, rate, reads=reads,
                     ))
+            reads.forget_dub()
             return length, measured, searched
 
         report(5)
+        looked_up()
         result.search_ms = max_offset_ms
         fast = None
         if prefer_fast:
             fast = _fast_pair(
                 primary_path, secondary_path, primary_duration, secondary_duration,
-                max_offset_ms, token, primary_track, secondary_track, window_s,
+                max_offset_ms, token, primary_track, secondary_track, window_s, reads=reads,
             )
             if fast is not None:
                 report(50)
@@ -757,7 +1155,7 @@ def analyze_pair(
                     primary_path, secondary_path, effective_window, max_offset_ms,
                     token, primary_track, secondary_track,
                     speed_candidates(primary_duration, secondary_duration),
-                    secondary_rate, primary_duration, secondary_duration,
+                    secondary_rate, primary_duration, secondary_duration, reads=reads,
                 )
                 if alternative is not None and alternative != secondary_rate:
                     secondary_rate = alternative
@@ -771,7 +1169,7 @@ def analyze_pair(
         def locate(step: Step) -> bool:
             return _localize_cut(
                 step, primary_path, secondary_path, effective_window, max_offset_ms, token,
-                primary_track, secondary_track, cut_probes, secondary_rate,
+                primary_track, secondary_track, cut_probes, secondary_rate, reads=reads,
             )
 
         def settle(step: Optional[Step]) -> Optional[Step]:
@@ -788,7 +1186,7 @@ def analyze_pair(
             else:
                 believed = not step.loose or (cut_probes > 0 and _levels_reproduced(
                     step, result.windows, primary_path, secondary_path, effective_window,
-                    max_offset_ms, token, primary_track, secondary_track, secondary_rate,
+                    max_offset_ms, token, primary_track, secondary_track, secondary_rate, reads=reads,
                 ))
             return step if believed else _reconcile(result, allow_step=False)
 
@@ -865,7 +1263,12 @@ def analyze_pair(
                 f"edited in several places (scenes cut or trimmed). The delay aligns only the part before the first "
                 f"change, about {_clock_of(result.cut.position_s)} in; the whole-timeline check maps every one."
             )
+        # The timeline reads both tracks whole; the survey's windows are done with.
+        reads.close()
         if not _survey_is_clean(result):
+            instead = otherwise(result) if otherwise else None
+            if instead is not None:
+                return instead
             measured = timeline and _measure_timeline(
                 result, primary_path, secondary_path, max_offset_ms, token,
                 primary_track, secondary_track,
@@ -894,6 +1297,8 @@ def analyze_pair(
     except MediaError as exc:
         result.error = str(exc)
         return result
+    finally:
+        reads.close()
 
 
 def _survey_is_clean(result: PairResult) -> bool:
@@ -918,6 +1323,61 @@ def _survey_is_clean(result: PairResult) -> bool:
         return False
     offsets = [w.estimate.delay_ms for w in usable]
     return max(offsets) - min(offsets) <= CLEAN_MAX_SPREAD_MS
+
+
+def _agreed_past_absent_windows(result: PairResult) -> Optional[float]:
+    """The one offset a survey found, where all that stands against it is
+    windows put where the dub has no audio.
+
+    A window before the dub starts, or after it ends, finds nothing whatever
+    the pair is, so it is no evidence of a cut. The offset is returned when
+    every other window found the dub at one offset -- as close as a clean
+    survey's, nothing stepping or drifting, at the files' own speed -- and
+    each window that found nothing has less than ABSENT_SHARE of itself inside
+    the dub at that offset. None otherwise, which leaves the pair to the
+    timeline.
+    """
+    if result.error or result.delay_ms is None or not result.windows or not result.secondary_duration_s:
+        return None
+    if result.is_likely_cut or result.is_rate_mismatch or result.has_significant_drift:
+        return None
+    if abs(result.speed_compensation - 1.0) > 1e-9:
+        return None
+    found = [w for w in result.windows if w.usable]
+    missing = [w for w in result.windows if not w.usable]
+    if len(found) < MIN_USABLE_WINDOWS or not missing:
+        return None
+    offsets = [w.estimate.delay_ms for w in found]
+    if max(offsets) - min(offsets) > CLEAN_MAX_SPREAD_MS:
+        return None
+    offset_ms = float(np.median(offsets))
+    starts, ends = _dub_on_the_videos_clock(result, offset_ms)
+    for window in missing:
+        inside = min(window.position_s + result.window_s, ends) - max(window.position_s, starts)
+        if inside >= result.window_s * ABSENT_SHARE:
+            return None
+    return offset_ms
+
+
+def _dub_on_the_videos_clock(result: PairResult, offset_ms: float) -> Tuple[float, float]:
+    """Where the dub's audio starts and ends in the video, at this offset."""
+    starts = -offset_ms / 1000.0
+    return starts, starts + (result.secondary_duration_s or 0.0)
+
+
+def _absent_note(survey: PairResult, offset_ms: float) -> str:
+    """What the dub has no audio for, said for a pair measured on the rest."""
+    starts, ends = _dub_on_the_videos_clock(survey, offset_ms)
+    parts = []
+    if starts > 0.0 and any(not w.usable and w.position_s < starts for w in survey.windows):
+        parts.append(f"the first {starts:.0f} s")
+    after = (survey.primary_duration_s or ends) - ends
+    if after > 0.0 and any(not w.usable and w.position_s + survey.window_s > ends for w in survey.windows):
+        parts.append(f"the last {after:.0f} s")
+    return (
+        f"The dub has no audio for {' and '.join(parts) or 'part'} of the video (a recap, a logo, an intro or "
+        "credits it lacks), so the delay was measured on the rest."
+    )
 
 
 def _measure_timeline(
@@ -1051,11 +1511,20 @@ def _apply_timeline(result: PairResult, plan) -> None:
     if not story:
         story.append("The whole timeline agrees with one delay.")
     named = bool(guide and guide["named"])
+    source_fps = guide["dubFps"] if named else None
+    target_fps = guide["videoFps"] if named else None
+    if guide and not named and guide["alternatives"]:
+        # A standard ratio that several conversions share, and no picture
+        # rate to say which: the survey's reading of the same drift names
+        # the likeliest, as it does when the timeline is not laid.
+        likely = diagnose(result.drift_ms_per_s, result.primary_fps, result.secondary_fps)
+        if likely is not None and likely.is_rate_mismatch:
+            source_fps, target_fps = likely.source_fps, likely.target_fps
     result.rate_diagnosis = RateDiagnosis(
         drift_ms_per_s=result.drift_ms_per_s,
         speed_ratio=guide["speed"] if guide else 1.0,
-        source_fps=guide["dubFps"] if named else None,
-        target_fps=guide["videoFps"] if named else None,
+        source_fps=source_fps,
+        target_fps=target_fps,
         is_rate_mismatch=bool(guide),
         is_likely_cut=bool(result.edits),
         cut_position_s=first_edit["videoS"] if first_edit else None,
@@ -1096,8 +1565,10 @@ def _explain_no_match(
     different audio, or audio only a check that was switched off could place.
     """
     reasons = [w.estimate.reason for w in result.windows if w.estimate.reason]
+    from .dubsync import NOT_MATCHED
+
     planned = getattr(result, "timeline_error", None)
-    if planned and "matched" not in planned and "placed" not in planned:
+    if planned and planned not in NOT_MATCHED and "matched" not in planned and "placed" not in planned:
         return planned
     if reasons and all(reason == SILENT_SECONDARY for reason in reasons):
         return (
@@ -1258,6 +1729,36 @@ def _note_stray_stretch(result: PairResult) -> None:
         )
 
 
+def _dub_span(
+    position_s: float, window_s: float, max_offset_ms: float, expect_ms: Optional[float]
+) -> Tuple[float, float]:
+    """Where the dub is read for a window at ``position_s``, on the video's
+    clock: (start, length). The length is zero or less when the expected
+    position lies before the dub starts."""
+    # The full head start the user asked for, with no cap of its own. Capping
+    # the margin below max_offset_ms quietly made every offset beyond the cap
+    # invisible: the matching audio was never decoded, so the correlation ran
+    # on unrelated audio and produced a confident wrong answer. The UI bounds
+    # max_offset_ms, so this is only ever as large as the user explicitly
+    # asked to search.
+    margin_s = max_offset_ms / 1000.0
+    centre_s = 0.0
+    if expect_ms is not None:
+        margin_s = NARROW_SEARCH_MS / 1000.0
+        # On the onset envelope's frame grid, as the full search always is
+        # (it starts whole seconds before the window): a dub read from an
+        # arbitrary fraction of a frame is framed out of step with the video,
+        # which moved a drifting pair's windows by a millisecond or two.
+        centre_s = _on_frame_grid(expect_ms) * (ENVELOPE_HOP / ANALYSIS_SR)
+    start = max(0.0, position_s + centre_s - margin_s)
+    return start, position_s + centre_s + margin_s + window_s - start
+
+
+def _on_frame_grid(offset_ms: float) -> int:
+    """An offset as a whole number of onset-envelope frames."""
+    return int(round(offset_ms / 1000.0 / (ENVELOPE_HOP / ANALYSIS_SR)))
+
+
 def _measure_window(
     primary_path: str,
     secondary_path: str,
@@ -1271,6 +1772,7 @@ def _measure_window(
     expect_ms: Optional[float] = None,
     min_peak_ratio: float = MIN_PEAK_RATIO,
     search_waveform: bool = True,
+    reads: Optional[_Reads] = None,
 ) -> OffsetEstimate:
     """Measure one window, padding the secondary so a shifted match still fits.
 
@@ -1304,53 +1806,52 @@ def _measure_window(
             speeds are being tried: a wrong speed confirms nothing anywhere,
             and searching for it at every one tripled what a pair with no
             match took to say so.
+        reads: the pair's read-ahead (``_Reads``). With it the two decodes
+            run side by side, and one the survey already started is waited
+            for instead of made again. The samples are the same either way.
     """
     # How much of the primary's clock one second of decoded secondary covers.
     speed = secondary_rate / ANALYSIS_SR
 
-    # The full head start the user asked for, with no cap of its own. Capping
-    # the margin below max_offset_ms quietly made every offset beyond the cap
-    # invisible: the matching audio was never decoded, so the correlation ran
-    # on unrelated audio and produced a confident wrong answer. The UI bounds
-    # max_offset_ms, so this is only ever as large as the user explicitly
-    # asked to search.
-    margin_s = max_offset_ms / 1000.0
-    centre_s = 0.0
-    if expect_ms is not None:
-        margin_s = NARROW_SEARCH_MS / 1000.0
-        # On the onset envelope's frame grid, as the full search always is
-        # (it starts whole seconds before the window): a dub read from an
-        # arbitrary fraction of a frame is framed out of step with the video,
-        # which moved a drifting pair's windows by a millisecond or two.
-        frame_s = ENVELOPE_HOP / ANALYSIS_SR
-        centre_s = round(expect_ms / 1000.0 / frame_s) * frame_s
-    secondary_start = max(0.0, position_s + centre_s - margin_s)
-    secondary_window = position_s + centre_s + margin_s + window_s - secondary_start
+    secondary_start, secondary_window = _dub_span(position_s, window_s, max_offset_ms, expect_ms)
     if secondary_window <= 0.0:
         return OffsetEstimate(None, 0.0, 0.0, "the expected position lies before the dub starts")
 
+    # Both the seek and the length of the dub's read are in its own timeline,
+    # and the span asked for is the one that becomes `secondary_window` long
+    # once stretched.
     try:
-        primary = load_audio(
-            primary_path,
-            ANALYSIS_SR,
-            duration=window_s,
-            offset=position_s,
-            token=token,
-            track=primary_track,
-            channels=2,
-        )
-        # Both the seek and the length are in the secondary's own timeline, and
-        # the span asked for is the one that becomes `secondary_window` long
-        # once stretched.
-        secondary = load_audio(
-            secondary_path,
-            secondary_rate,
-            duration=secondary_window / speed,
-            offset=secondary_start / speed,
-            token=token,
-            track=secondary_track,
-            channels=2,
-        )
+        if reads is None:
+            primary = load_audio(
+                primary_path,
+                ANALYSIS_SR,
+                duration=window_s,
+                offset=position_s,
+                token=token,
+                track=primary_track,
+                channels=2,
+            )
+            secondary = load_audio(
+                secondary_path,
+                secondary_rate,
+                duration=secondary_window / speed,
+                offset=secondary_start / speed,
+                token=token,
+                track=secondary_track,
+                channels=2,
+            )
+        else:
+            reads.ahead("primary", ANALYSIS_SR, position_s, window_s)
+            failed = None
+            try:
+                secondary = reads.take("secondary", secondary_rate, secondary_start / speed, secondary_window / speed)
+            except MediaError as exc:
+                failed = exc
+            # The video's failure is the one reported when both fail, as it
+            # was when the video was read first.
+            primary = reads.take("primary", ANALYSIS_SR, position_s, window_s)
+            if failed is not None:
+                raise failed
     except MediaError as exc:
         return OffsetEstimate(None, 0.0, 0.0, str(exc))
 
@@ -1485,6 +1986,7 @@ def _fast_pair(
     primary_track: int,
     secondary_track: int,
     window_s: float,
+    reads: Optional[_Reads] = None,
 ):
     """One long window plus an end check: the script-speed route.
 
@@ -1502,12 +2004,15 @@ def _fast_pair(
     span = min(primary_duration, secondary_duration)
     if span < FAST_MIN_SPAN_S:
         return None
+    # Handed on only when there is one, so a measurement that does not know
+    # of read-ahead is called as it always was.
+    ahead = {"reads": reads} if reads is not None else {}
 
     length = min(FAST_WINDOW_S, span)
     first_pos = min(5.0, span * 0.02)
     first = _measure_window(
         primary_path, secondary_path, first_pos, length,
-        max_offset_ms, token, primary_track, secondary_track, ANALYSIS_SR,
+        max_offset_ms, token, primary_track, secondary_track, ANALYSIS_SR, **ahead,
     )
     if not first.matched:
         return None
@@ -1523,7 +2028,7 @@ def _fast_pair(
     margin_s = abs(first.delay_ms) / 1000.0 + FAST_VERIFY_MARGIN_S
     check = _measure_window(
         primary_path, secondary_path, check_pos, check_length,
-        margin_s * 1000.0, token, primary_track, secondary_track, ANALYSIS_SR,
+        margin_s * 1000.0, token, primary_track, secondary_track, ANALYSIS_SR, **ahead,
     )
     if not check.matched:
         return None
@@ -1545,6 +2050,7 @@ def _search_speed(
     already_tried: int,
     primary_duration: float,
     secondary_duration: Optional[float] = None,
+    reads: Optional[_Reads] = None,
 ) -> Optional[int]:
     """Find the playback speed that makes this pair correlate, by trying them.
 
@@ -1564,6 +2070,7 @@ def _search_speed(
     # A window in the middle: far enough in that a drifting pair has separated,
     # and not the credits at either end.
     position = max(0.0, (primary_duration - window_s) / 2.0)
+    ahead = {"reads": reads} if reads is not None else {}
 
     best = None
     tried = 0
@@ -1580,7 +2087,7 @@ def _search_speed(
         estimate = _measure_window(
             primary_path, secondary_path, position, window_s,
             max_offset_ms, token, primary_track, secondary_track, rate,
-            min_peak_ratio=CORROBORATION_PEAK_RATIO, search_waveform=False,
+            min_peak_ratio=CORROBORATION_PEAK_RATIO, search_waveform=False, **ahead,
         )
         # Decisive, not merely matched. Six trials are six chances at a
         # coincidence, so the bar here has to be higher than for a single
@@ -1603,7 +2110,7 @@ def _search_speed(
         if not decisive and tried <= CORROBORATED_TRIALS and plausible:
             decisive = _corroborated(
                 primary_path, secondary_path, window_s, max_offset_ms, token,
-                primary_track, secondary_track, rate, primary_duration, position, estimate,
+                primary_track, secondary_track, rate, primary_duration, position, estimate, reads=reads,
             )
         if decisive and (best is None or estimate.peak_ratio > best[0]):
             best = (estimate.peak_ratio, rate)
@@ -1638,6 +2145,7 @@ def _corroborated(
     primary_duration: float,
     first_position: float,
     first: OffsetEstimate,
+    reads: Optional[_Reads] = None,
 ) -> bool:
     """Whether a trial speed holds at two more places in the file.
 
@@ -1659,6 +2167,7 @@ def _corroborated(
     places = [span * share for share in (0.15, 0.85, 0.32, 0.68)]
     if _independent([first_position] + places, window_s) < 3:
         return False
+    ahead = {"reads": reads} if reads is not None else {}
     for index, position in enumerate(places):
         remaining = len(places) - index
         if len(found) + remaining < 3:
@@ -1668,7 +2177,7 @@ def _corroborated(
         estimate = _measure_window(
             primary_path, secondary_path, position, window_s,
             max_offset_ms, token, primary_track, secondary_track, rate,
-            min_peak_ratio=CORROBORATION_PEAK_RATIO, search_waveform=False,
+            min_peak_ratio=CORROBORATION_PEAK_RATIO, search_waveform=False, **ahead,
         )
         if _decisive(estimate):
             return True
@@ -1772,6 +2281,7 @@ def _levels_reproduced(
     primary_track: int,
     secondary_track: int,
     secondary_rate: int,
+    reads: Optional[_Reads] = None,
 ) -> bool:
     """Whether new audio from each side of a loose step reads that side's level.
 
@@ -1789,6 +2299,7 @@ def _levels_reproduced(
     middle_ms = (step.before_ms + step.after_ms) / 2.0
     # One narrowed search takes in both levels, with room to land elsewhere.
     narrow = max_offset_ms > NARROW_SEARCH_MS and abs(step.magnitude_ms) < NARROW_SEARCH_MS
+    ahead = {"reads": reads} if reads is not None else {}
     for side, held in (
         ("before", [p for p in positions if p < step.split_position_s][::-1]),
         ("after", [p for p in positions if p >= step.split_position_s]),
@@ -1806,7 +2317,7 @@ def _levels_reproduced(
             estimate = _measure_window(
                 primary_path, secondary_path, spot, length, max_offset_ms, token,
                 primary_track, secondary_track, secondary_rate,
-                expect_ms=_compensated_ms(spot, middle_ms, speed) if narrow else None,
+                expect_ms=_compensated_ms(spot, middle_ms, speed) if narrow else None, **ahead,
             )
             read = _side_of_cut(estimate, step)
             if read is not None and read != side:
@@ -1828,6 +2339,7 @@ def _localize_cut(
     secondary_track: int,
     probes: int,
     secondary_rate: int = ANALYSIS_SR,
+    reads: Optional[_Reads] = None,
 ) -> bool:
     """Narrow down where the cut is, and decide whether to believe in it.
 
@@ -1857,6 +2369,7 @@ def _localize_cut(
 
     lower, upper = step.earliest_s, step.latest_s
     saw_before = saw_after = False
+    ahead = {"reads": reads} if reads is not None else {}
 
     for _ in range(probes):
         if upper - lower <= 2.0 * probe_window:
@@ -1875,6 +2388,7 @@ def _localize_cut(
             primary_track,
             secondary_track,
             secondary_rate,
+            **ahead,
         )
         side = _side_of_cut(estimate, step)
         if side is None:

@@ -25,6 +25,7 @@ import {
   formatFps,
   formatSize,
   frameOffset,
+  isBlockingCut,
   playerDelayMs,
   resultKey,
   streamSummary,
@@ -139,13 +140,26 @@ function Conf({ r }: { r?: SyncResult }) {
 
 function Delay({ r }: { r?: SyncResult }) {
   const ms = r ? playerDelayMs(r.delayMs) : null;
-  return <span className="r num" style={{ display: "flex" }}>{!r ? null : ms === null || r.isLikelyCut ? <Dash /> : delayText(r.delayMs)}</span>;
+  return <span className="r num" style={{ display: "flex" }}>{!r ? null : ms === null || isBlockingCut(r) ? <Dash /> : delayText(r.delayMs)}</span>;
+}
+
+/** What a cut result is, in a sentence: a slip the delay holds through,
+ *  cuts of a second or two that Dub sync (or MKVBatchMux, while muxing)
+ *  mends, or a different cut of the film. */
+export function cutSentence(r: SyncResult): string {
+  const at = r.cutPositionS ? ` near ${formatDuration(r.cutPositionS)}` : "";
+  const count = r.cutCount ?? 1;
+  const largest = r.largestCutMs != null ? `${(r.largestCutMs / 1000).toFixed(r.largestCutMs < 100 ? 3 : 2)} s` : null;
+  if (r.isMinorSlip) return `The offset slips by about a frame${at}. The delay holds: nothing a viewer can see.`;
+  if (r.isMinorCuts)
+    return `${count === 1 ? "One small cut" : `${count} small cuts`}${largest ? ` (${count === 1 ? "" : "the largest "}${largest})` : ""}, the first${at || " early on"}: black between scenes that one file holds and the other does not. One delay is right only up to the first; Dub sync mends them all.`;
+  return r.cutPositionS ? `A scene is missing near ${formatDuration(r.cutPositionS)}.` : "The windows land on different offsets: this is another edit.";
 }
 
 /** Status word for a measured result. */
 export function resultState(r: SyncResult): [St, string] {
   if (r.error || r.delayMs === null) return ["bad", shortError(r.error)];
-  if (r.isLikelyCut) return ["warn", "Different cut"];
+  if (r.isLikelyCut) return ["warn", r.isMinorSlip ? "Minor slip" : r.isMinorCuts ? "Minor cuts" : "Different cut"];
   // A frame-rate change drifts by design, and Fix corrects the speed with the
   // delay; the details say which rates. It is only worth a word when the
   // match is not a confident one.
@@ -447,10 +461,8 @@ function ResultDetails({
       <Box title={title}>
         <div>
           <div className="t3">Result</div>
-          <div className="big">Different cut</div>
-          <div className="t2">
-            {r.cutPositionS ? `A scene is missing near ${formatDuration(r.cutPositionS)}.` : "The windows land on different offsets: this is another edit."}
-          </div>
+          <div className="big">{r.isMinorSlip ? "Minor slip" : r.isMinorCuts ? "Minor cuts" : "Different cut"}</div>
+          <div className="t2">{cutSentence(r)}</div>
         </div>
         <CutChart r={r} />
         <Btn icon={<ArrowRightRegular />} onClick={onOpenDubSync}>Open in Dub sync</Btn>
@@ -830,7 +842,7 @@ function ListPage(props: WorkspaceProps) {
             <Tr key={row.key} on={withDetails(mode, state) && row.key === focused?.key} onClick={() => onFocus(row.key)} label={row.name}>
               {!withChk ? (
                 <span aria-hidden />
-              ) : row.r && !row.r.error && row.r.delayMs !== null && !row.r.isLikelyCut ? (
+              ) : row.r && !row.r.error && row.r.delayMs !== null && !isBlockingCut(row.r) ? (
                 <Chk name={`Fix ${row.name}`} on={selectedKeys.has(row.key)} onChange={() => onToggle(row.key)} />
               ) : (
                 // Nothing to fix (a failure, another cut): the box stays empty.

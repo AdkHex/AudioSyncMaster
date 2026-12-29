@@ -27,6 +27,7 @@ import { estimateRemainingMs, initialSyncState, syncReducer, validateSelection }
 import {
   MAX_COMPARE_INPUTS,
   ffmpegCommandFor,
+  isBlockingCut,
   resultKey,
   type AnalyzeRequest,
   type FileItem,
@@ -381,7 +382,7 @@ export function AnalysePage({ mode, hidden }: { mode: Mode; hidden: boolean }) {
         // Pre-select what is safe to fix: confident, not a different cut. In
         // Find match only each dub's best release.
         const confident = run.results.filter(
-          (r) => !r.error && r.delayMs !== null && !r.isLikelyCut && (r.confidence ?? 0) >= 0.75,
+          (r) => !r.error && r.delayMs !== null && !isBlockingCut(r) && (r.confidence ?? 0) >= 0.75,
         );
         const picks =
           mode === "compare"

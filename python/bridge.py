@@ -37,6 +37,7 @@ for candidate in (BASE_DIR, ROOT_DIR):
         sys.path.insert(0, candidate)
 
 try:
+    from audiosync.analyze import WIDE_SEARCH_MS
     from audiosync.batch import BatchEvents, BatchOptions, run_batch, summarize
     from audiosync.matching import (
         MAX_COMPARE_INPUTS,
@@ -150,6 +151,9 @@ def handle_analyze(request: dict) -> None:
         timeline=bool(request.get("timeline", True)),
         find_cuts=bool(request.get("findCuts", True)),
         find_speed=bool(request.get("findSpeed", True)),
+        # On unless the app says otherwise, so every app that measures a pair
+        # searches it as far: zero or false turns it off.
+        wide_ms=float(request.get("wideSearchMs", WIDE_SEARCH_MS) or 0.0) or None,
     )
 
     # A pairing the user corrected by hand wins outright. Re-matching here
