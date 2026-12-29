@@ -30,7 +30,8 @@ shipped, and Settings → About in the app shows the built version.
 
 CI then:
 
-- runs the full test suite on Linux, Windows and macOS, plus Rust checks
+- runs the full test suite on Linux and Windows, plus Rust checks (the macOS
+  build is made but not tested: the app is used on Windows)
 - builds installers for all three platforms
 - signs the updater artifacts with the private key held in GitHub Secrets
 - publishes a release tagged `v<version>` with a `latest.json` manifest

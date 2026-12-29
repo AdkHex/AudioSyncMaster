@@ -85,7 +85,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        # Not macOS: the app is used on Windows, and its runner was the one a
+        # release waited on. The macOS build below is made without this test.
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -101,10 +103,6 @@ jobs:
       - name: Install FFmpeg (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
-
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
 
       # Pinned: Chocolatey moved to FFmpeg 9.1 on 2026-11-20, whose native AAC
       # encoder spins forever on stereo 192k opening on silence; two subtitle
