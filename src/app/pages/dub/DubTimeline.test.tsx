@@ -17,7 +17,7 @@ function render(props: Partial<React.ComponentProps<typeof DubTimeline>> = {}): 
   return renderToStaticMarkup(<DubTimeline plan={plan} mode="done" fetchPeaks={never} cursor={createCursorStore()} {...props} />);
 }
 
-const blocks = (html: string, kind: string) => html.match(new RegExp(`class="segm ${kind}(?: sel)?"`, "g")) ?? [];
+const blocks = (html: string, kind: string) => html.match(new RegExp(`class="segm ${kind}(?: r-[a-z]+)?(?: sel)?"`, "g")) ?? [];
 
 describe("DubTimeline", () => {
   it("draws the mockup's timeline: ruler, two labelled lanes, the minimap", () => {
@@ -45,7 +45,11 @@ describe("DubTimeline", () => {
     expect(html.match(/class="segm dub sel"/g)).toHaveLength(1);
     // The minimap marks every stretch taken from the original. The view's
     // frame shows only when zoomed in: here the whole film is in view.
-    expect(html.match(/<i style="left:[\d.]+%;width:max\(2px, [\d.]+%\)"><\/i>/g)).toHaveLength(4);
+    expect(html.match(/<i class="r-[a-z]+" style="left:[\d.]+%;width:max\(2px, [\d.]+%\)"><\/i>/g)).toHaveLength(4);
+    // Each is hatched in the colour of why the original plays there, and
+    // the key under the map names the colours this plan uses.
+    expect(html).toContain('class="segm fill r-cut"');
+    expect(html).toContain('class="tl-key"');
     expect(html).not.toContain("<b style=");
   });
 

@@ -423,8 +423,11 @@ def test_the_planner_shows_its_drafts_stage_by_stage():
                     assert piece.note == DRAFT_NOTE
                 cursor = piece.end_s
             assert abs(cursor - 240.0) < 1e-6
-        # The first draft is coarse: the stretches are there, at the right offsets.
-        first = [s for s in drafts[0].segments if s.kind == "dub"]
+        # The drafts fill in from the left as the video is gone through. The
+        # first to reach its far end is coarse: the stretches are there, at
+        # the right offsets.
+        reaching = next(d for d in drafts if max(s.end_s for s in d.segments if s.kind == "dub") > 230.0)
+        first = [s for s in reaching.segments if s.kind == "dub"]
         assert len(first) >= 2
         for a, b, offset in expected:
             assert any(abs(s.offset_s - offset) < 0.05 for s in first), (offset, [s.offset_s for s in first])

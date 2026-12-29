@@ -270,6 +270,7 @@ jobs:
             --hidden-import audiosync.mux \
             --hidden-import audiosync.dubsync \
             --collect-submodules audiosync.dubplan \
+            --collect-submodules audiosync.align \
             --hidden-import audiosync.dubrender \
             --hidden-import audiosync.voicefix \
             --hidden-import audiosync.voicetools \

@@ -751,7 +751,7 @@ export const DubTimeline = forwardRef<DubTimelineHandle, DubTimelineProps>(funct
               if (!kind) return null;
               const x0 = xOf(Math.max(s.startS, view.startS));
               const x1 = xOf(Math.min(s.endS, view.endS));
-              return <div key={i} className={cx("segm", kind, selected === i && "sel")} style={{ left: x0, width: Math.max(1, x1 - x0) }} />;
+              return <div key={i} className={cx("segm", kind, kind === "fill" && reasonClass(s), selected === i && "sel")} style={{ left: x0, width: Math.max(1, x1 - x0) }} />;
             })}
             <canvas ref={dubCanvasRef} className="dub-wave" aria-hidden />
             {editable &&
@@ -785,19 +785,53 @@ export const DubTimeline = forwardRef<DubTimelineHandle, DubTimelineProps>(funct
       >
         {plan.segments.map((s, i) =>
           s.kind === "fill" && s.note !== DRAFT_NOTE ? (
-            <i key={i} style={{ left: `${(s.startS / duration) * 100}%`, width: `max(2px, ${((s.endS - s.startS) / duration) * 100}%)` }} />
+            <i key={i} className={reasonClass(s)} style={{ left: `${(s.startS / duration) * 100}%`, width: `max(2px, ${((s.endS - s.startS) / duration) * 100}%)` }} />
           ) : null,
         )}
         {/* The view's frame only once zoomed in: around the whole film it
             read as a broken outline. */}
         {view.endS - view.startS < duration * 0.995 && <b style={{ left: box.x0, width: box.x1 - box.x0 }} />}
       </div>
+      {mode !== "loaded" && <TimelineKey plan={plan} />}
     </div>
   );
 });
 
 /** The playhead: a line over the lanes with a small triangle on top. On
  *  its own, so the playhead moving every frame redraws only itself. */
+/** Why the original plays over a piece, as the class its hatching and its
+ *  mark on the map are coloured by (ui.css: .r-cut, .r-silent, .r-unmatched,
+ *  .r-head, .r-tail). A plan from before reasons were written has cuts. */
+const REASON_KEYS: { reason: string; key: string; label: string }[] = [
+  { reason: "cut", key: "k-cut", label: "Cut from the dub" },
+  { reason: "silent", key: "k-silent", label: "Dub silent" },
+  { reason: "unmatched", key: "k-unmatched", label: "Replaced in the dub" },
+  { reason: "head", key: "k-edge", label: "Before the dub starts" },
+  { reason: "tail", key: "k-edge", label: "After the dub ends" },
+];
+
+function reasonOf(s: DubSyncPlan["segments"][number]): string {
+  return REASON_KEYS.some((k) => k.reason === s.reason) ? (s.reason as string) : "cut";
+}
+
+function reasonClass(s: DubSyncPlan["segments"][number]): string {
+  return `r-${reasonOf(s)}`;
+}
+
+/** What each colour on the timeline is, for the kinds this plan has. */
+function TimelineKey({ plan }: { plan: DubSyncPlan }) {
+  const present = new Set(plan.segments.filter((s) => s.kind === "fill" && s.note !== DRAFT_NOTE).map(reasonOf));
+  if (present.size === 0) return null;
+  return (
+    <div className="tl-key" aria-label="Timeline key">
+      <span className="k-dub"><i aria-hidden />Dub</span>
+      {REASON_KEYS.filter((k) => present.has(k.reason)).map((k) => (
+        <span key={k.reason} className={k.key}><i aria-hidden />{k.label}</span>
+      ))}
+    </div>
+  );
+}
+
 function HeadLine({
   cursor,
   view,

@@ -450,10 +450,18 @@ def plan_dubsync(
     envelopes: Optional[dict] = None,
     dub_rate: Optional[float] = None,
     draft: Optional[Callable[[DubSyncPlan], None]] = None,
+    engine: Optional[str] = None,
 ) -> DubSyncPlan:
     """Work out which stretch of the dub belongs at every moment of the video.
 
+    The plan is made by ``align`` -- both tracks decoded once and compared
+    as waveforms, see ``align.mapper`` -- and, for a pair that shares
+    nothing it can hold on to, by the envelope planner in this module,
+    which the plan then says.
+
     Args:
+        engine: ``align`` or ``envelope`` to use that one alone; None (or
+            the ``AUDIOSYNC_ENGINE`` environment variable) for the above.
         search_s: how far beyond the duration difference to look for the dub.
         speed: playback-speed factor to decode the dub at; None tries the
             standard frame-rate conversions if the files will not correlate
@@ -477,6 +485,67 @@ def plan_dubsync(
             the video not yet placed shown as fills marked ``not placed
             yet``; nothing in it is final until the plan is returned.
     """
+    engine = engine or os.environ.get("AUDIOSYNC_ENGINE") or None
+    say = log or (lambda _m: None)
+    if engine != "envelope":
+        from .align.planner import plan_tracks
+
+        plan = plan_tracks(
+            video_path, dub_path, video_track, dub_track, speed=speed, fill_gain_db=fill_gain_db,
+            keep_unmatched_dub=keep_unmatched_dub, token=token, progress=progress, log=log,
+            dub_rate=dub_rate, draft=draft,
+        )
+        if engine == "align" or plan.error not in NOT_MATCHED:
+            return plan
+        # Nothing of one track could be found in the other. The envelope
+        # planner asks less of a pair -- only that sound arrives in both at
+        # the same moments over thirty seconds -- so it is asked before the
+        # pair is called unrelated; what it finds is placed more coarsely.
+        say(f"{plan.error}; trying the envelope planner")
+        second = _plan_by_envelope(
+            video_path, dub_path, video_track, dub_track, search_s, speed, fill_gain_db, keep_unmatched_dub,
+            token, progress, log, envelopes, dub_rate, draft,
+        )
+        if second.error:
+            return plan
+        second.warnings.insert(
+            0,
+            "the two tracks share too little for the waveform comparison, so this plan rests on the coarser "
+            "envelope comparison alone -- check every cut",
+        )
+        return second
+    return _plan_by_envelope(
+        video_path, dub_path, video_track, dub_track, search_s, speed, fill_gain_db, keep_unmatched_dub,
+        token, progress, log, envelopes, dub_rate, draft,
+    )
+
+
+NOT_MATCHED = (
+    "The two tracks do not appear to be the same material",
+    "No part of the dub could be matched to the video",
+    "No part of the dub could be placed on the video",
+)
+"""What ``align`` says of a pair it found nothing in."""
+
+
+def _plan_by_envelope(
+    video_path: str,
+    dub_path: str,
+    video_track: int,
+    dub_track: int,
+    search_s: float,
+    speed: Optional[float],
+    fill_gain_db: Optional[float],
+    keep_unmatched_dub: bool,
+    token: Optional[CancellationToken],
+    progress: Optional[ProgressFn],
+    log: Optional[LogFn],
+    envelopes: Optional[dict],
+    dub_rate: Optional[float],
+    draft: Optional[Callable[[DubSyncPlan], None]],
+) -> DubSyncPlan:
+    """The plan from onset envelopes: the method this module's docstring
+    describes."""
     plan = DubSyncPlan(video_path, dub_path, video_track, dub_track)
     say = log or (lambda _m: None)
 
