@@ -29,6 +29,10 @@ SILENT_RMS = 3.0
 """RMS of a whole track, in 16-bit steps, below which it is silence: about
 -80 dBFS, under any real mix's noise floor."""
 
+PITCH_KEPT_MARK = "speed was changed with its pitch kept"
+"""In the warning of a plan laid by its grains (``Mapping.evidence``): how a
+measurement taken from the plan knows to say so too."""
+
 JOIN_LAG_S = 0.0005
 """Two neighbouring pieces whose lags are this close are one piece: the
 same lag measured twice -- a scene that shares only its bass with the video
@@ -237,7 +241,14 @@ def plan_tracks(
         plan.notes.append(_evidence_note(mapping))
         say(plan.notes[-1])
         plan.notes.extend(mapping.notes)
-        if mapping.evidence == "bands":
+        if mapping.evidence == "grains":
+            plan.warnings.append(
+                f"the dub's {PITCH_KEPT_MARK}, which leaves it wandering about "
+                f"{max(1, round(mapping.wander_s * 1000.0))} ms either side of the video's time all the way along: "
+                "it is laid to within that, and a cut in it is placed to a tenth of a second or so, not to the "
+                "sample; check the cuts"
+            )
+        elif mapping.evidence == "bands":
             plan.warnings.append(
                 "the dub shares no waveform with the video -- another master, or a speed change that kept the "
                 "pitch -- so it was laid by when sound arrives in each band, which places a cut to about a "
@@ -280,6 +291,11 @@ def plan_tracks(
 
 def _evidence_note(mapping: Mapping) -> str:
     """What the sync rests on."""
+    if mapping.evidence == "grains":
+        return (
+            f"the tracks share their music and effects a few hundredths of a second at a time, as a speed "
+            f"change that kept the pitch leaves them: {100 * mapping.share:.0f}% of the dub's windows were found"
+        )
     if mapping.evidence == "bands":
         return (
             f"the tracks share when their music and effects arrive, not the waveform itself: "

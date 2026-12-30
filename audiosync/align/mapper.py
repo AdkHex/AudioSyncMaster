@@ -77,6 +77,14 @@ grains a pitch-keeping speed change leaves of the original waveform."""
 ANCHORS_MIN = 12
 """A walk is fitted through at least this many anchors where the file has
 room for them side by side."""
+ANCHORS_MAX = 120
+"""...and through no more than this many, spread over the whole of it. What
+tells a speed is how far apart the first and last are, which a longer file
+gives by itself: a film read every 15 s had five hundred, each a transform
+at 16 kHz, to fit a slope a hundred fix as well."""
+LEFT_WALK_S = 0.00002
+"""A walk measured to be this much or less from the first anchor to the
+last is left as it is: a third of a sample."""
 SNAP_WALK_S = 0.0003
 """A measured speed is taken for the standard one next to it when the two
 would part by less than this over the anchors it was measured from."""
@@ -93,9 +101,58 @@ CONTINUE_REACH_S = 0.05
 """...at the find's lag to within this: what a speed a part in a thousand
 out walks between two windows, and more."""
 
+# -- a dub that wanders -------------------------------------------------------
+
+GRAIN_REACH_S = 0.06
+"""How far a dub stretched with its pitch kept strays from one lag, at most:
+the stretcher lays it down a grain at a time, each where it joins the last
+best, and what it makes wanders a frame or so either side of the video's
+time without ever settling. Two windows further apart than this are at two
+lags."""
+GRAIN_SHARE = 0.5
+"""Neighbouring windows of a sound dub sit at one lag to a fraction of a
+millisecond, and part only at a cut. When this share of them part by more
+than the search can misread and less than ``GRAIN_REACH_S``, the dub is
+wandering and is laid by its windows (``map_grains``)."""
+GRAIN_MIN_WINDOWS = 8
+GRAIN_SNAP_S = 0.005
+"""A speed read from the windows is the standard one beside it when the two
+would part by less than this from the first window to the last: what a
+thousand readings a frame out can tell apart, with room."""
+GRAIN_MEMORY = 5
+"""Windows whose middle lag says where a run of them stands."""
+GRAIN_RUN = 2
+"""Windows that must stand together to be a stretch; fewer are a window
+that lay across a cut, or a repeated cue."""
+GRAIN_EDGE_S = 2.0
+GRAIN_EDGE_STEP_S = 0.5
+"""A cut between two runs is looked for with windows this long, this far
+apart: it is placed to about the second of these..."""
+GRAIN_FINE_S = 0.5
+GRAIN_FINE_STEP_S = 0.1
+"""...and then, where windows this short are found on both sides of it, to
+about a tenth of a second."""
+GRAIN_SEARCH_S = 0.5
+GRAIN_EDGE_Z = 6.0
+"""A short window says which side of a cut it is on when it is found this
+clearly at one lag and no better than three quarters as clearly at the
+other."""
+
 # -- discovery ----------------------------------------------------------------
 
 REACH_S = 120.0
+STRIDE_SHARE = 0.8
+"""A window found just where the last one was, with this share of its frames
+agreeing, has said all the next window would: windows overlap by half, so
+that one is passed over and the one after it carries on. Anything less -- a
+window that moved, that agrees only in part, or that had to be looked for --
+and every window is asked again."""
+CLOSE_S = 1.0
+"""A window is looked for this close to where the last one was found before
+it is looked for across REACH_S. Nearly every window of a film is there --
+a cut is the exception -- and a search of two seconds of lags is a fortieth
+of the work of one of four minutes, which is what a two-hour film spent most
+of its time on. A window not found this close is searched as it always was."""
 WIDE_AFTER_S = 30.0
 """Audible video that goes by with no window found before one is looked for
 in the whole dub."""
@@ -166,6 +223,10 @@ UNMATCHED_MIN_S = 1.0
 SILENT_RUN_S = 0.25
 MIN_GAP_S = 0.02
 SAME_LAG_S = 0.005
+ROUGH_BINS = 2.0
+"""A lag no window could read exactly is the search's own reading of it,
+good to about one ``Tuning.lag_bin_s`` either way. Two such stretches that
+touch, this many bins apart or less, are at one lag."""
 """Two stretches whose lags are this close are one scene of the dub."""
 NEAR_LAG_S = 0.1
 """...and this close, the same scene conformed a frame or two apart:
@@ -270,6 +331,8 @@ class Hit:
     lag_s: float
     z: float
     sign: float
+    share: float = 0.0
+    """How much of the window agrees at the lag, frame by frame."""
 
 
 @dataclass
@@ -339,7 +402,12 @@ class Mapping:
     speed: float = 1.0
     speed_confirmed: bool = False
     evidence: str = "waveform"
-    """``waveform`` or ``bands``: what the two tracks were found to share."""
+    """``waveform``, ``grains`` or ``bands``: what the two tracks were found
+    to share. Grains are the waveform a few tens of milliseconds at a time:
+    what a speed change that kept the pitch leaves of it."""
+    wander_s: float = 0.0
+    """For ``grains``: how far the dub strays either side of the lag it is
+    laid at."""
     stretches: List[Stretch] = field(default_factory=list)
     share: float = 0.0
     """Share of frames inside matched stretches that agree: how much of the
@@ -523,7 +591,7 @@ def _anchors(ev, length_s: float, start_lag_s: float) -> List[Tuple[float, float
     # and its speed was left at the nearest round figure -- 25/24 for a dub
     # that was 25/23.976.
     span = ev.video_s - length_s - 2.0
-    step = min(ev.tune.anchor_step_s, max(length_s, span / ANCHORS_MIN))
+    step = max(min(ev.tune.anchor_step_s, max(length_s, span / ANCHORS_MIN)), span / ANCHORS_MAX)
     for t in np.arange(1.0, ev.video_s - length_s - 1.0, step):
         found = None
         for reach in (0.3, REACH_S):
@@ -541,15 +609,22 @@ def _anchors(ev, length_s: float, start_lag_s: float) -> List[Tuple[float, float
     return out
 
 
-def _slope(anchors: List[Tuple[float, float]], bin_s: float) -> Optional[float]:
+def _slope(anchors: List[Tuple[float, float]], bin_s: float, step_s: float = 15.0) -> Optional[float]:
     """How fast the lag walks, in seconds per second, from anchors that may
-    have cuts between them."""
+    have cuts between them.
+
+    ``step_s`` is how far apart anchors are when a file is short enough to
+    have them all (``Tuning.anchor_step_s``). Two with no cut between them
+    are no further apart in lag than 50 ms over that, and in proportion
+    where a long file's are spread wider: a film's anchors are a minute
+    apart, and 24 against 23.976 walks 63 ms between two of them."""
     if len(anchors) < 4:
         return None
     t = np.array([a[0] for a in anchors])
     lag = np.array([a[1] for a in anchors])
-    steps = np.diff(lag) / np.diff(t)
-    near = np.abs(np.diff(lag)) < 0.05
+    apart = np.diff(t)
+    steps = np.diff(lag) / apart
+    near = np.abs(np.diff(lag)) < 0.05 * np.maximum(1.0, apart / step_s)
     if near.sum() < 3:
         return None
     rough = float(np.median(steps[near]))
@@ -663,16 +738,22 @@ def find_speed(
     for round_index in range(SPEED_ROUNDS):
         length = ev.tune.anchor_s[min(round_index, len(ev.tune.anchor_s) - 1)]
         anchors = _anchors(ev, length, start_lag)
-        slope = _slope(anchors, ev.tune.lag_bin_s)
+        slope = _slope(anchors, ev.tune.lag_bin_s, ev.tune.anchor_step_s)
         if slope is None:
             break
         start_lag = anchors[0][1]
         spans = [(t - length / 2.0, length, lag) for t, lag in anchors]
         seen += [lag for _t, lag in anchors]
         log(f"lag walks {slope * 1e6:+.2f} ppm at {ev.speed:.7f}x ({len(anchors)} anchors)")
-        if abs(slope) < ev.tune.speed_done:
+        done = abs(slope) < ev.tune.speed_done
+        # A walk too slow to need another round is still taken off where it
+        # adds up: left in, 0.2 ppm is a millisecond and a half by the end
+        # of a film, which the map then lays as a staircase of lags half a
+        # millisecond apart, and puts a cut where two of its steps meet.
+        if not done or abs(slope) * (anchors[-1][0] - anchors[0][0]) > LEFT_WALK_S:
+            ev.set_speed(ev.speed / (1.0 + slope))
+        if done:
             break
-        ev.set_speed(ev.speed / (1.0 + slope))
     # A standard speed within what the anchors could tell apart is that
     # speed: over a short file, a third of a millisecond end to end.
     covered = max(s[0] + s[1] for s in spans) - min(s[0] for s in spans)
@@ -698,7 +779,8 @@ def _accept(ev, start_s: float, length_s: float, lo_s: float, hi_s: float, count
             continue
         frames, sign, _z = confirm(ev, start_s, length_s, peak.lag_s)
         if frames >= MIN_FRAMES and _continues(ev, start_s, length_s, peak.lag_s):
-            hits.append(Hit(start_s, length_s, peak.lag_s, peak.z, sign))
+            total = max(1, int((length_s - ev.frame_s) / ev.hop_s) + 1)
+            hits.append(Hit(start_s, length_s, peak.lag_s, peak.z, sign, frames / total))
     return hits
 
 
@@ -769,10 +851,25 @@ def discover(
     starts = np.arange(0.0, max(ev.tune.step_s, ev.video_s - ev.frame_s), ev.tune.step_s)
     chunk = ev.tune.chunk_s
     lost_s, wait_s = 0.0, WIDE_AFTER_S
+    strides = 2.0 * ev.tune.step_s <= chunk
+    steady = passed = False
     for index, start in enumerate(starts):
         start = float(start)
+        if passed and index + 1 < len(starts):
+            passed = False
+            if index % 4 == 0:
+                progress(index / max(1, len(starts)))
+            continue
         near = (lag - REACH_S, lag + REACH_S)
-        found = _accept(ev, start, chunk, *near)
+        close = _accept(ev, start, chunk, lag - CLOSE_S, lag + CLOSE_S)
+        found = close or _accept(ev, start, chunk, *near)
+        # The same lag, whole, twice running: the window that starts half-way
+        # through this one is passed over.
+        still = (
+            len(close) == 1 and abs(close[0].lag_s - lag) <= ev.tune.lag_bin_s and close[0].share >= STRIDE_SHARE
+        )
+        passed = strides and still and steady
+        steady = still
         if not found and not _quiet_span(ev, start, start + chunk):
             for lo, hi in _lag_ranges(known, REACH_S, near):
                 found += _accept(ev, start, chunk, lo, hi)
@@ -795,6 +892,207 @@ def discover(
     if show is not None and len(hits) > shown:
         show(hits)
     return hits
+
+
+def _one_per_window(hits: List[Hit]) -> List[Hit]:
+    """Each window at the lag it was found at most clearly, in order."""
+    best: dict = {}
+    for hit in hits:
+        if hit.start_s not in best or hit.z > best[hit.start_s].z:
+            best[hit.start_s] = hit
+    return [best[start] for start in sorted(best)]
+
+
+def wanders(ev, hits: List[Hit]) -> bool:
+    """Whether the dub strays about the video's time instead of holding it:
+    see ``GRAIN_SHARE``."""
+    if not hasattr(ev, "fine_search"):
+        return False
+    found = _one_per_window(hits)
+    steps = [
+        abs(after.lag_s - before.lag_s) for before, after in zip(found, found[1:])
+        if after.start_s - before.start_s <= 2.0 * ev.tune.step_s + 1e-6
+    ]
+    if len(steps) < GRAIN_MIN_WINDOWS:
+        return False
+    strayed = sum(1 for step in steps if ROUGH_BINS * ev.tune.lag_bin_s < step <= GRAIN_REACH_S)
+    return strayed >= GRAIN_SHARE * len(steps)
+
+
+def _grain_turn(
+    ev, a_lag_s: float, b_lag_s: float, lo_s: float, hi_s: float, fine: bool = False,
+) -> Optional[Tuple[float, float]]:
+    """Where between two times the dub stops sitting near one lag and starts
+    sitting near another, and how surely: the middle of what lies between
+    the last short window found at the first and the first found at the
+    second, and half the distance between two windows.
+
+    Coarsely with the search, two seconds at a time, which always answers;
+    then ``fine`` -- half a second at a time at the full rate -- which
+    answers only where windows that short are found on both sides.
+    """
+    reach = min(GRAIN_REACH_S, abs(a_lag_s - b_lag_s) / 2.0)
+    length, step = (GRAIN_FINE_S, GRAIN_FINE_STEP_S) if fine else (GRAIN_EDGE_S, GRAIN_EDGE_STEP_S)
+
+    def clear(start_s: float, lag_s: float) -> float:
+        if fine:
+            peak = ev.refine(start_s, length, lag_s, reach_s=reach)
+            return peak.z if peak is not None else 0.0
+        peaks = ev.search(start_s, length, lag_s - GRAIN_SEARCH_S, lag_s + GRAIN_SEARCH_S, count=3)
+        return max([p.z for p in peaks if abs(p.lag_s - lag_s) <= reach], default=0.0)
+
+    bar = Z_EXACT if fine else GRAIN_EDGE_Z
+    votes: List[Tuple[float, bool]] = []
+    for start in np.arange(lo_s, max(lo_s + step, hi_s - length), step):
+        first, second = clear(float(start), a_lag_s), clear(float(start), b_lag_s)
+        if max(first, second) >= bar and min(first, second) <= 0.75 * max(first, second):
+            votes.append((float(start) + length / 2.0, first > second))
+    if not votes:
+        return None if fine else ((lo_s + hi_s) / 2.0, (hi_s - lo_s) / 2.0)
+    # The turn that leaves the fewest windows on the wrong side of it.
+    wrong = [
+        sum(1 for _at, is_first in votes[:k] if not is_first) + sum(1 for _at, is_first in votes[k:] if is_first)
+        for k in range(len(votes) + 1)
+    ]
+    k = int(np.argmin(wrong))
+    if fine and (k < 2 or len(votes) - k < 2 or wrong[k] > 0):
+        return None
+    before = votes[k - 1][0] if k > 0 else lo_s
+    after = votes[k][0] if k < len(votes) else hi_s
+    return (before + after) / 2.0, step
+
+
+def _grain_runs(found: List[Hit]) -> List[List[Hit]]:
+    """Windows that stand together, as runs: each within ``GRAIN_REACH_S``
+    of where the few before it stand."""
+
+    def level(run: List[Hit], ending: bool) -> float:
+        part = run[-GRAIN_MEMORY:] if ending else run[:GRAIN_MEMORY]
+        return float(np.median([h.lag_s for h in part]))
+
+    runs: List[List[Hit]] = []
+    for hit in found:
+        if runs and abs(hit.lag_s - level(runs[-1], True)) <= GRAIN_REACH_S:
+            runs[-1].append(hit)
+        else:
+            runs.append([hit])
+    solid: List[List[Hit]] = []
+    for run in runs:
+        if len(run) < GRAIN_RUN:
+            continue
+        # With a stray window between them dropped, two runs may be one.
+        if solid and abs(level(solid[-1], True) - level(run, False)) <= GRAIN_REACH_S:
+            solid[-1].extend(run)
+        else:
+            solid.append(run)
+    return solid
+
+
+def _grain_walk(runs: List[List[Hit]]) -> Optional[float]:
+    """How fast the lag still walks along the runs, in seconds per second:
+    one slope through all of them, each about its own middle."""
+    above = below = 0.0
+    for run in runs:
+        if len(run) < GRAIN_MIN_WINDOWS:
+            continue
+        at = np.array([h.start_s for h in run])
+        lag = np.array([h.lag_s for h in run])
+        at, lag = at - at.mean(), lag - lag.mean()
+        above += float((at * lag).sum())
+        below += float((at * at).sum())
+    return above / below if below > 0.0 else None
+
+
+def map_grains(ev, result: Mapping, hits: List[Hit], say: LogFn) -> None:
+    """Lay a dub that wanders, from where its windows were found.
+
+    A speed change that keeps the pitch cuts the dub into grains a few tens
+    of milliseconds long and lays each where it joins the one before best.
+    What comes out follows the video without holding any lag: every window
+    of it is found, a frame or so from the last. Lines of exact lags have
+    nothing to rest on there -- there are dozens, the path goes from one to
+    the next every few seconds, and every step of it is placed as a cut.
+
+    So this dub is laid by its windows: runs of them that stay within
+    ``GRAIN_REACH_S`` of one another are a stretch, at their middle lag,
+    and where a run gives way to another further off the dub was cut. The
+    cut is placed with short windows: to a tenth of a second where they are
+    found on both sides of it, to half a second otherwise.
+    """
+    found = _one_per_window(hits)
+    step, chunk = ev.tune.step_s, ev.tune.chunk_s
+    solid = _grain_runs(found)
+    # The speed, again, from every window: the anchors it was found from
+    # are a hundred readings each a frame out, and leave a walk in the lags
+    # that the windows -- fifteen times as many -- do not.
+    walk = _grain_walk(solid)
+    if walk is not None:
+        span = found[-1].start_s - found[0].start_s
+        speed = ev.speed / (1.0 + walk)
+        for standard in STANDARD_SPEEDS:
+            if abs(speed / standard - 1.0) * span <= GRAIN_SNAP_S:
+                speed = standard
+                break
+        ratio = speed / ev.speed
+        if abs(ratio - 1.0) * span > ROUGH_BINS * ev.tune.lag_bin_s:
+            say(f"the windows walk {walk * 1e6:+.2f} ppm at {ev.speed:.7f}x: speed {speed:.7f}")
+            # Where each window sits at the new speed: its place in the dub,
+            # scaled, less its place in the video.
+            found = [
+                replace(h, lag_s=(h.start_s + h.length_s / 2.0 + h.lag_s) * ratio - (h.start_s + h.length_s / 2.0))
+                for h in found
+            ]
+            ev.set_speed(speed)
+            result.speed = float(speed)
+            solid = _grain_runs(found)
+    if not solid:
+        result.error = "No part of the dub could be matched to the video"
+        return
+
+    stretches: List[Stretch] = []
+    strays: List[float] = []
+    for run in solid:
+        lags = np.array([h.lag_s for h in run])
+        lag = float(np.median(lags))
+        strays.extend(np.abs(lags - lag).tolist())
+        windows = int(round((run[-1].start_s - run[0].start_s) / step)) + 1
+        stretches.append(Stretch(
+            run[0].start_s, run[-1].start_s + run[-1].length_s, lag,
+            sign=1.0 if sum(h.sign for h in run) >= 0 else -1.0,
+            z=float(np.median([h.z for h in run])), covered=min(1.0, len(run) / max(1, windows)),
+        ))
+    for index in range(1, len(stretches)):
+        last, this = stretches[index - 1], stretches[index]
+        need = max(0.0, last.lag_s - this.lag_s)
+        middle, doubt = _grain_turn(
+            ev, last.lag_s, this.lag_s, solid[index - 1][-1].start_s, solid[index][0].start_s + chunk)
+        closer = _grain_turn(
+            ev, last.lag_s, this.lag_s, middle - need / 2.0 - GRAIN_EDGE_S, middle + need / 2.0 + GRAIN_EDGE_S,
+            fine=True)
+        if closer is not None:
+            middle, doubt = closer
+        cut = min(max(middle - need / 2.0, last.start_s + MIN_STRETCH_S), this.end_s - need - MIN_STRETCH_S)
+        last.end_s, this.start_s = cut, cut + need
+        last.end_doubt_s = this.start_doubt_s = doubt
+        say(f"the dub goes from {last.lag_s:+.3f}s to {this.lag_s:+.3f}s at about {_clock(cut)}")
+    # The first and last windows found are the dub's ends where they are the
+    # video's.
+    first, final = stretches[0], stretches[-1]
+    if solid[0][0].start_s <= step:
+        first.start_s = max(0.0, -first.lag_s)
+    if solid[-1][-1].start_s + chunk >= ev.video_s - step:
+        final.end_s = min(ev.video_s, ev.dub_s - final.lag_s)
+
+    starts = len(np.arange(0.0, max(step, ev.video_s - ev.frame_s), step))
+    result.evidence = "grains"
+    result.share = min(1.0, len(found) / max(1, starts))
+    result.strength = float(np.median([h.z for h in found]))
+    result.wander_s = float(np.percentile(strays, 95)) if strays else 0.0
+    say(f"the dub wanders {result.wander_s * 1000.0:.0f} ms either side of the video's time: a speed change that "
+        f"kept the pitch; laid by its windows, {len(stretches)} stretch{'es' if len(stretches) != 1 else ''}")
+    result.stretches = _fill_in(ev, [s for s in stretches if s.length_s >= MIN_STRETCH_S], result.notes)
+    if not result.matched:
+        result.error = "No part of the dub could be matched to the video"
 
 
 def build_lines(ev, hits: List[Hit], lines: Optional[List[Line]] = None) -> List[Line]:
@@ -1616,12 +1914,12 @@ def follow_walks(ev, stretches: List[Stretch], notes: List[str], log: LogFn) -> 
     return out
 
 
-def _measure(ev, stretch: Stretch) -> float:
+def _measure(ev, stretch: Stretch) -> Optional[float]:
     """The stretch's lag as exactly as the evidence reads it, from windows
-    inside it."""
+    inside it. None where no window of it reads one."""
     length = min(ev.tune.chunk_s, stretch.length_s)
     if length < 0.3:
-        return stretch.lag_s
+        return None
     count = int(min(7, max(1, stretch.length_s // (2 * ev.tune.chunk_s) + 1)))
     lags = []
     for index in range(count):
@@ -1629,7 +1927,60 @@ def _measure(ev, stretch: Stretch) -> float:
         peak = ev.refine(start, length, stretch.lag_s, reach_s=0.003)
         if peak is not None and peak.z >= Z_EXACT:
             lags.append(peak.lag_s)
-    return float(np.median(lags)) if lags else stretch.lag_s
+    return float(np.median(lags)) if lags else None
+
+
+def _level_rough(ev, stretches: List[Stretch], rough: List[Stretch]) -> None:
+    """Give each stretch whose lag could not be read exactly the lag of the
+    stretch it touches, where the two are no further apart than the search
+    could tell.
+
+    A scene that shares only its bass with the video is found by the search
+    and by nothing finer, and the search reads its lag a third of a
+    millisecond either way. Its windows then fall in two bins and make two
+    lines, and the path lays the one scene in pieces that go from one line
+    to the other and back -- three or four "edits" of half a millisecond
+    where there is none. Which of the two readings a piece has is chance;
+    what the scene's lag is, the piece of it that could be read says.
+
+    Only between stretches that touch, and never by more than
+    ``ROUGH_BINS``: a lag that walks is a staircase of stretches too, but
+    each of its steps is read exactly and is left alone.
+    """
+    if not rough or not hasattr(ev, "fine_search"):
+        return
+    reach = ROUGH_BINS * ev.tune.lag_bin_s
+    ordered = sorted((s for s in stretches if s.lag_s is not None), key=lambda s: s.start_s)
+    unread = {id(s) for s in rough}
+
+    def beside(index: int) -> List[Stretch]:
+        here = ordered[index]
+        out = []
+        if index > 0 and here.start_s - ordered[index - 1].end_s < MIN_GAP_S:
+            out.append(ordered[index - 1])
+        if index + 1 < len(ordered) and ordered[index + 1].start_s - here.end_s < MIN_GAP_S:
+            out.append(ordered[index + 1])
+        return [o for o in out if o.sign == here.sign and abs(o.lag_s - here.lag_s) <= reach]
+
+    while unread:
+        # From the stretches that were read, outwards through those that
+        # were not.
+        moved = True
+        while moved:
+            moved = False
+            for index, stretch in enumerate(ordered):
+                if id(stretch) not in unread:
+                    continue
+                read = [o for o in beside(index) if id(o) not in unread]
+                if read:
+                    stretch.lag_s = max(read, key=lambda o: o.length_s).lag_s
+                    unread.discard(id(stretch))
+                    moved = True
+        # What is left touches nothing that was read: the longest of it is
+        # the best reading there is, and stands as one.
+        left = [s for s in ordered if id(s) in unread]
+        if left:
+            unread.discard(id(max(left, key=lambda s: s.length_s)))
 
 
 def _split_unmatched(ev, stretches: List[Stretch]) -> List[Stretch]:
@@ -1801,6 +2152,10 @@ def _map_with(
         ev, start_lag, lambda f: report(0.15 + 0.45 * f, "finding the offsets"), seen,
         (lambda found: draft(_sketch(found))) if draft is not None else None,
     )
+    if wanders(ev, hits):
+        report(0.9, "measuring the offsets")
+        map_grains(ev, result, hits, say)
+        return
     lines = build_lines(ev, hits)
     say(f"{len(hits)} windows found, {len(lines)} distinct lags")
     if not lines:
@@ -1835,9 +2190,15 @@ def _map_with(
     report(0.88, "looking for what is left")
     stretches = rescue_faint(ev, stretches, result.notes, say)
     report(0.9, "measuring the offsets")
+    rough: List[Stretch] = []
     for stretch in stretches:
         if stretch.line is not None:
-            stretch.lag_s = _measure(ev, stretch)
+            exact = _measure(ev, stretch)
+            if exact is None:
+                rough.append(stretch)
+            else:
+                stretch.lag_s = exact
+    _level_rough(ev, stretches, rough)
     stretches = follow_walks(ev, stretches, result.notes, say)
     result.stretches = _fill_in(ev, _split_unmatched(ev, stretches), result.notes)
     if draft is not None and result.matched:

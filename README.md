@@ -62,6 +62,14 @@ rate. The app reads each file's rate and names the conversion — "timed against
 a 25fps source, but this video is 23.976fps" — along with the resampling factor
 that cancels it exactly.
 
+A pair that is one conversion from start to end is answered by the six windows
+that found it, in a couple of seconds for a two-hour film: their offsets lie on
+one line, and a cut anywhere would have moved every window after it off that
+line. Only a pair that is not one delay or one speed is read end to end. A dub
+whose speed was changed *with its pitch kept* holds no offset for longer than a
+few hundredths of a second, so it is reported to within a few milliseconds and
+not to the sample, and says so.
+
 Drift larger than any standard conversion can produce (beyond ~45 ms/s) means
 something else: the files contain different material. Those are reported as
 **Different cut** and excluded from the fixable set, because no single delay or
@@ -161,7 +169,11 @@ only the scenes the dub really lacks are filled. A dub at a different
 speed is caught two ways: a large conversion (PAL) by trying the standard
 ones on the audio, and a small one (24 against 23.976 fps, a millisecond a
 second) by reading the drift off the coarse alignment itself; either way the
-dub is decoded at the compensating rate throughout. A dub conformed scene
+dub is decoded at the compensating rate throughout. A dub whose speed was
+changed with its pitch kept is the video's waveform laid down a grain at a
+time, each a few milliseconds from where a steady speed would put it; it
+is laid by where each ten seconds of it sits instead of on exact offsets,
+and a cut in it is placed to about a tenth of a second. A dub conformed scene
 by scene, with some scenes a few frames out, is followed scene by scene:
 steps as small as a few milliseconds are followed when the readings are
 sharp enough to tell them apart, and a step is believed only when the

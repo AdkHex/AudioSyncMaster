@@ -234,6 +234,12 @@ CORROBORATION_DURATION_SHARE = 0.02
 # the first snapped to a neighbouring one (25/24 for 25/23.976).
 MAX_RATE_REFINEMENTS = 2
 
+# The windows of a survey between which a speed is looked for before the rest
+# are measured: two are the fewest a walk shows between, and by the fourth
+# most of the survey is done and there is little left to save.
+HINT_AFTER = 2
+HINT_UNTIL = 3
+
 # A measured drift is taken to be a standard conversion when it lies this close
 # to one, as a share of that conversion's own drift (with RATE_SNAP_FLOOR as
 # the least). Smeared windows measure a 24 -> 23.976 drift of 1.0 ms/s as
@@ -334,10 +340,36 @@ WIDE_SEARCH_MS = 300000.0
 # Below this a match is noise, not a measurement, and is searched for again.
 PLACED_MIN_CONFIDENCE = 0.5
 
+# How many windows a line must run through before it is taken for a steady
+# speed with nothing else in it: four leave two to disagree with the line the
+# other two would draw by themselves.
+STEADY_SPEED_MIN_WINDOWS = 4
+
+# How far a window may sit from the line through all of them and the pair
+# still be one steady speed, where the windows were measured at the files' own.
+# A speed change that keeps the pitch (atempo, a broadcast time-squeeze) copies
+# the film in grains and lays each a little further on, so a window reads the
+# offset of whichever grains are loudest in it: across a two-hour film taken
+# from 24 to 23.976 that way the six windows sat up to 23 ms off the line.
+# About a frame, which is also the smallest step a picture edit makes.
+STEADY_SPEED_SCATTER_MS = 45.0
+
 # A window with less than this much of itself inside the dub fell where the
 # dub has no audio -- before it starts or after it ends -- and finding nothing
 # there says nothing about the pair. With more, the window had enough to match
 # and did not, which is the timeline's to explain.
+PITCH_KEPT_WINDOW_S = 8.0
+"""A dub slowed with its pitch kept is the video's own waveform laid down a
+grain at a time, so a window of it is found at the files' own speed -- at
+whichever moment inside the window carries most. Over the survey's 45 s the
+lag walks 45 ms, and that is how far its windows scatter and how far out the
+delay they add up to can be. Over a window this short it walks 8 ms, and the
+reading is good to half of that."""
+PITCH_KEPT_AGREE_MS = 15.0
+"""Short windows this close to their middle value agree on where the dub
+starts; fewer than STEADY_SPEED_MIN_WINDOWS of them and the survey's own
+figure stands."""
+
 ABSENT_SHARE = 1.0 / 3.0
 
 # Where the survey's progress ends and the timeline's begins, when it may run.
@@ -510,6 +542,12 @@ class PairResult:
     searched_wide: bool = False
     """Whether the pair was searched again over WIDE_SEARCH_MS because the
     first search placed nothing, whichever of the two this result is."""
+    pitch_kept: bool = False
+    """Whether the dub runs at another frame rate's speed with its pitch kept:
+    the windows are sharp at the files' own speed, which a resampled dub's
+    never are, while their offsets walk like a conversion's. Such a dub is the
+    film in grains, each a few tens of milliseconds from where a steady speed
+    would put it, so no measurement of it is finer than that."""
 
     @property
     def placed(self) -> bool:
@@ -658,6 +696,7 @@ class PairResult:
             "cutCount": len(self.cut_sizes_ms),
             "largestCutMs": max(self.cut_sizes_ms) if self.cut_sizes_ms else None,
             "searchedWide": self.searched_wide,
+            "pitchKept": self.pitch_kept,
             "cutPositionS": self.cut.position_s if self.cut else (self.edits[0]["videoS"] if self.edits else None),
             "cutUncertaintyS": self.cut.uncertainty_s if self.cut else (self.edits[0]["uncertaintyS"] if self.edits else None),
             "cutMagnitudeMs": self.cut.magnitude_ms if self.cut else (self.edits[0]["jumpMs"] if self.edits else None),
@@ -983,8 +1022,11 @@ def _analyze(
         # audio itself confirms the rate.
         secondary_rate = ANALYSIS_SR
 
-        def sweep(rate: int, progress_from: int = 5, progress_to: int = 80):
+        def sweep(rate: int, progress_from: int = 5, progress_to: int = 80, stop=None):
             """Measure every window with the secondary running at this speed.
+
+            ``stop`` is asked after each window but the last, with the windows
+            measured so far, whether to leave the rest unmeasured.
 
             Returns the window length, the windows, and how far either side of
             its centre the narrowest window searched (``PairResult.search_ms``).
@@ -1106,6 +1148,8 @@ def _analyze(
                         settled = found
                 measured.append(WindowResult(position, estimate))
                 report(progress_from + int((progress_to - progress_from) * (index + 1) / len(spots)))
+                if stop is not None and index + 1 < len(spots) and stop(measured):
+                    break
 
             # A loop in the music can confirm a period away from a true offset
             # that lies outside the search around zero. The windows after it
@@ -1139,11 +1183,37 @@ def _analyze(
             if fast is not None:
                 report(50)
 
+        # Whether the windows were sharp at the files' own speed, which a dub
+        # resampled to another frame rate never is (see ``pitch_kept``).
+        sharp_as_it_is = False
         if fast is not None:
             effective_window, windows = fast
             result.speed_compensation = 1.0
         else:
-            effective_window, windows, result.search_ms = sweep(secondary_rate)
+            # A dub at another frame rate shows in the first windows: blunt,
+            # and each further out than the last by what that conversion walks.
+            # Measuring the rest that way first is most of what such a pair
+            # took -- every window searched twice, and found smeared -- so the
+            # speed they point to is tried as soon as they point to one, and
+            # kept only if every window then agrees to the waveform. Anything
+            # short of that is measured from the top as it always was.
+            hinted = [None]
+
+            def points_to_a_speed(measured: List[WindowResult]) -> bool:
+                hinted[0] = _hinted_rate(measured)
+                return hinted[0] is not None
+
+            effective_window, windows, result.search_ms = sweep(
+                secondary_rate, stop=points_to_a_speed if find_speed and expect_ms is None else None)
+            if hinted[0] is not None:
+                trial_window, trial, trial_search = sweep(hinted[0], 30, 80)
+                if _settled_at(trial, hinted[0] / ANALYSIS_SR):
+                    secondary_rate, effective_window, windows, result.search_ms = hinted[0], trial_window, trial, trial_search
+                else:
+                    effective_window, windows, result.search_ms = sweep(secondary_rate)
+            if secondary_rate == ANALYSIS_SR:
+                found = [w for w in windows if w.usable]
+                sharp_as_it_is = bool(found) and 2 * sum(1 for w in found if w.estimate.confirmed) > len(found)
 
             # Too little to work with, which is what a rate conversion looks
             # like when the durations did not predict it -- and they often
@@ -1263,6 +1333,27 @@ def _analyze(
                 f"edited in several places (scenes cut or trimmed). The delay aligns only the part before the first "
                 f"change, about {_clock_of(result.cut.position_s)} in; the whole-timeline check maps every one."
             )
+        if result.is_rate_mismatch and result.has_significant_drift and result.cut is None:
+            result.pitch_kept = sharp_as_it_is and abs(result.speed_compensation - 1.0) <= 1e-9
+            if result.pitch_kept and _survey_is_one_speed(result):
+                _settle_pitch_kept(result, lambda position_s, expect_ms: _measure_window(
+                    primary_path, secondary_path, position_s, PITCH_KEPT_WINDOW_S, max_offset_ms, token,
+                    primary_track, secondary_track, expect_ms=expect_ms, reads=reads,
+                ))
+            if result.pitch_kept:
+                result.rate_diagnosis.explanation += (
+                    " The dub's speed was changed with its pitch kept, which moves each sound a few hundredths of a "
+                    "second by itself: converting it back syncs it to within about a frame, not to the sample."
+                )
+            speed = result.rate_diagnosis.speed_ratio
+            if result.delay_at_start_ms is not None and speed and speed > 0:
+                # What the timeline writes for these pairs, from the survey
+                # that now answers most of them (see ``_survey_is_one_speed``).
+                result.rate_guide = conversion_guide(
+                    result.primary_fps, speed, result.secondary_duration_s,
+                    True if _survey_is_one_speed(result) else None,
+                    offset_ms=result.delay_at_start_ms * speed, sample_rate=result.secondary_sample_rate,
+                )
         # The timeline reads both tracks whole; the survey's windows are done with.
         reads.close()
         if not _survey_is_clean(result):
@@ -1315,14 +1406,91 @@ def _survey_is_clean(result: PairResult) -> bool:
     usable = [w for w in result.windows if w.usable]
     if len(usable) < len(result.windows):
         return False
-    if result.is_likely_cut or result.is_rate_mismatch or result.has_significant_drift:
-        return False
-    if abs(result.speed_compensation - 1.0) > 1e-9:
+    if result.is_likely_cut:
         return False
     if result.confidence < CLEAN_MIN_CONFIDENCE:
         return False
+    if result.is_rate_mismatch or result.has_significant_drift or abs(result.speed_compensation - 1.0) > 1e-9:
+        return _survey_is_one_speed(result)
     offsets = [w.estimate.delay_ms for w in usable]
     return max(offsets) - min(offsets) <= CLEAN_MAX_SPREAD_MS
+
+
+def _survey_is_one_speed(result: PairResult) -> bool:
+    """Whether the survey is the whole answer for a dub at another speed: one
+    standard frame-rate conversion from start to end, and nothing else.
+
+    Every window found the dub (``_survey_is_clean`` has asked), their offsets
+    lie along one line, and the line is a conversion between two frame rates
+    releases use. That is as much one answer as one offset is: a cut anywhere
+    between two windows moves every window after it off the line, exactly as
+    it moves them off a single offset. The timeline was read for these pairs
+    all the same, and a two-hour film at 24 against 23.976 took a minute and a
+    half to say what the windows had said in three seconds -- and, where the
+    speed change had kept the pitch, ten minutes to say less: laid by when
+    sound arrives in each band, the same dub came back as a dozen doubtful
+    edits.
+
+    How close to the line depends on what the windows were measured on. With
+    the speed taken off and the waveforms agreeing, they sit as close as the
+    windows of a single offset do. At the files' own speed they are a dub
+    whose speed was changed with its pitch kept, which lays the film down in
+    grains a few tens of milliseconds from where a steady speed would put
+    them (see STEADY_SPEED_SCATTER_MS).
+    """
+    if not (result.is_rate_mismatch and result.has_significant_drift):
+        return False
+    usable = [w for w in result.windows if w.usable]
+    if len(usable) < STEADY_SPEED_MIN_WINDOWS or result.delay_at_start_ms is None:
+        return False
+    # The line as the result reports it: codec delay is already off its
+    # intercept and still in the windows' own offsets.
+    start = result.delay_at_start_ms + result.codec_delay_ms
+    away = [abs(w.estimate.delay_ms - (start + result.drift_ms_per_s * w.position_s)) for w in usable]
+    if abs(result.speed_compensation - 1.0) > 1e-9 and not result.pitch_kept:
+        return max(away) <= CLEAN_MAX_SPREAD_MS / 2.0
+    return max(away) <= STEADY_SPEED_SCATTER_MS
+
+
+def _settle_pitch_kept(result: PairResult, measure: Callable[[float, float], OffsetEstimate]) -> None:
+    """Read where a pitch-kept dub starts from short windows, in place of
+    the survey's long ones (see ``PITCH_KEPT_WINDOW_S``).
+
+    One short window from the middle of each of the survey's, each asked for
+    where the survey's line puts it. What they read is laid against the
+    conversion's own drift -- a standard ratio is exact, where a slope
+    through six scattered windows is not -- and their middle value is the
+    delay at the start. ``measure`` reads one window at a position, around
+    an expected offset.
+    """
+    usable = [w for w in result.windows if w.usable]
+    ratio = result.rate_diagnosis.speed_ratio if result.rate_diagnosis else None
+    if not usable or not ratio or result.delay_at_start_ms is None or not result.window_s:
+        return
+    drift = _drift_for(ratio)
+    start = result.delay_at_start_ms + result.codec_delay_ms
+    lead = max(0.0, (result.window_s - PITCH_KEPT_WINDOW_S) / 2.0)
+    starts = []
+    for window in usable:
+        position = window.position_s + lead
+        try:
+            estimate = measure(position, start + result.drift_ms_per_s * position)
+        except MediaError:
+            continue
+        if estimate.matched and estimate.confirmed:
+            # The window reads the dub about its own middle.
+            starts.append(estimate.delay_ms - drift * (position + PITCH_KEPT_WINDOW_S / 2.0))
+    if len(starts) < STEADY_SPEED_MIN_WINDOWS:
+        return
+    middle = float(np.median(starts))
+    if sum(1 for value in starts if abs(value - middle) <= PITCH_KEPT_AGREE_MS) < STEADY_SPEED_MIN_WINDOWS:
+        return
+    moved = middle - start
+    result.delay_at_start_ms += moved
+    result.delay_ms += moved
+    for name in ("start_delay_ms", "end_delay_ms"):
+        if getattr(result, name) is not None:
+            setattr(result, name, getattr(result, name) + moved)
 
 
 def _agreed_past_absent_windows(result: PairResult) -> Optional[float]:
@@ -1482,6 +1650,16 @@ def _apply_timeline(result: PairResult, plan) -> None:
     # the original") and stay with it in ``timeline``; a measurement carries
     # the ones that bear on the delay.
     result.warnings.extend(w for w in plan.warnings if DAMAGE_MARK in w and w not in result.warnings)
+    from .align.planner import PITCH_KEPT_MARK
+
+    wandering = [w for w in plan.warnings if PITCH_KEPT_MARK in w]
+    if wandering:
+        # It bears on the delay as much as on the laying: the figure is good
+        # to the dub's own wander, and its cuts to a tenth of a second.
+        result.pitch_kept = True
+        result.warnings.extend(w[0].upper() + w[1:] + "." for w in wandering)
+    elif changed_speed:
+        result.pitch_kept = False
     if plan.rate_confirmed is False:
         result.warnings.append(
             "The dub's frame rate could not be confirmed from the audio, so it was taken to be the video's. "
@@ -2231,18 +2409,68 @@ def _compensating_rate(result: PairResult, current_rate: int) -> Optional[int]:
     ratio = speed_ratio_for(drift)
     if ratio <= 0.0:
         return None
+    standard = _standard_beside(drift)
+    if standard is not None:
+        ratio = standard
+    rate = int(round(ANALYSIS_SR * ratio))
+    return None if rate == current_rate else rate
+
+
+def _standard_beside(drift_ms_per_s: float) -> Optional[float]:
+    """The standard conversion a drift sits beside, as a speed, or None."""
     nearest = None
     for standard in STANDARD_RATIOS:
         expected = _drift_for(float(standard))
-        gap = abs(drift - expected)
+        gap = abs(drift_ms_per_s - expected)
         if gap <= max(RATE_SNAP_FLOOR_MS_PER_S, RATE_SNAP_SHARE * abs(expected)) and (
             nearest is None or gap < nearest[0]
         ):
             nearest = (gap, float(standard))
-    if nearest is not None:
-        ratio = nearest[1]
-    rate = int(round(ANALYSIS_SR * ratio))
-    return None if rate == current_rate else rate
+    return nearest[1] if nearest is not None else None
+
+
+def _hinted_rate(measured: List[WindowResult]) -> Optional[int]:
+    """The decode rate the first windows of a survey already point to, or None.
+
+    Two or three windows in, all found and none of them sharp, the last
+    further out than the first by what one standard conversion walks between
+    them, and any between them along the same line to within what a window
+    smeared by that speed can read. A dub at the video's own speed is sharp;
+    one whose speed was changed with its pitch kept is sharp too, and is
+    measured as it is; and a cut puts the windows a cut apart, not a
+    conversion's walk.
+    """
+    if not HINT_AFTER <= len(measured) <= HINT_UNTIL:
+        return None
+    if not all(w.usable and not w.estimate.confirmed for w in measured):
+        return None
+    first, last = measured[0], measured[-1]
+    apart = last.position_s - first.position_s
+    if apart <= 0.0:
+        return None
+    drift = (last.estimate.delay_ms - first.estimate.delay_ms) / apart
+    if abs(drift) <= DRIFT_SIGNIFICANT_MS_PER_S or abs(drift) > MAX_RATE_DRIFT_MS_PER_S:
+        return None
+    standard = _standard_beside(drift)
+    if standard is None:
+        return None
+    walk = _drift_for(standard)
+    for window in measured[1:-1]:
+        along = first.estimate.delay_ms + walk * (window.position_s - first.position_s)
+        if abs(window.estimate.delay_ms - along) > STEADY_SPEED_SCATTER_MS:
+            return None
+    rate = int(round(ANALYSIS_SR * standard))
+    return None if rate == ANALYSIS_SR else rate
+
+
+def _settled_at(trial: List[WindowResult], speed: float) -> bool:
+    """Whether a sweep at a hinted speed is the pair measured: every window
+    found, every one confirmed by the waveforms, all at one offset on that
+    speed's clock."""
+    if not trial or not all(w.usable and w.estimate.confirmed for w in trial):
+        return False
+    offsets = [_compensated_ms(w.position_s, w.estimate.delay_ms, speed) for w in trial]
+    return max(offsets) - min(offsets) <= NARROW_AGREEMENT_MS
 
 
 def _sharper(trial: List[WindowResult], before: List[WindowResult]) -> bool:

@@ -1075,6 +1075,8 @@ def stream_audio(
     audio_filter: Optional[str] = None,
     lead_s: float = 0.0,
     issues: Optional[List[str]] = None,
+    core_only: bool = False,
+    span: Optional[Tuple[float, float]] = None,
 ) -> Iterator[np.ndarray]:
     """Decode a whole stream from t=0 in fixed blocks, without ever seeking.
 
@@ -1102,19 +1104,39 @@ def stream_audio(
             picture frame and a muxer all use.
         issues: given a list, the decode errors FFmpeg reported and decoded
             past are added to it: a damaged file that still decodes.
+        core_only: decode a DTS track's core alone (see ``load_audio``). For
+            analysis only: what is written to a file is decoded in full.
+        span: ``(offset_s, duration_s)`` on the file's clock to decode in
+            place of the whole stream, reached by the exact seek (see
+            ``_exact_command``). Only where ``can_stream_span`` says that seek
+            is exact; ``lead_s`` and ``audio_filter`` do not apply to it. A
+            caller that joins spans must check the joins: a file whose
+            timestamps jump is one clock to a seek and another to a count of
+            samples from the top.
     """
     check_readable(path)
     if token:
         token.raise_if_cancelled()
 
-    command = [ffmpeg_path(), "-nostdin", "-v", "error", "-i", path,
-               "-map", f"0:a:{max(0, track)}", "-vn", "-sn", "-dn"]
-    if audio_filter:
-        command.extend(["-af", audio_filter])
-    command.extend([
-        "-f", "f32le", "-acodec", "pcm_f32le",
-        "-ar", str(sr), "-ac", str(max(1, channels)), "-",
-    ])
+    if span is not None:
+        offset = float(span[0]) + kept_priming(path, track)[0]
+        exact = _exact_command(path, sr, float(span[1]), offset, track, max(1, channels), core_only) if can_stream_span(path, track) else None
+        if exact is None:
+            raise MediaError(f"{os.path.basename(path)} cannot be read from the middle exactly")
+        command = exact[0][:2] + ["-v", "error"] + exact[0][2:]
+        prefetch.warm(path, exact[1], exact[2], token)
+        lead_s = 0.0
+    else:
+        command = [ffmpeg_path(), "-nostdin", "-v", "error"]
+        if core_only:
+            command.extend(["-core_only", "1"])
+        command.extend(["-i", path, "-map", f"0:a:{max(0, track)}", "-vn", "-sn", "-dn"])
+        if audio_filter:
+            command.extend(["-af", audio_filter])
+        command.extend([
+            "-f", "f32le", "-acodec", "pcm_f32le",
+            "-ar", str(sr), "-ac", str(max(1, channels)), "-",
+        ])
 
     frame_bytes = 4 * max(1, channels)
     block_bytes = max(frame_bytes, int(block_s * sr) * frame_bytes)
@@ -1144,7 +1166,7 @@ def stream_audio(
     produced = 0
     # Priming this build decodes as sound, dropped before anything is yielded
     # (see ``kept_priming``); zero on a build that skips it.
-    drop = int(round(kept_priming(path, track)[1] * sr))
+    drop = int(round(kept_priming(path, track)[1] * sr)) if span is None else 0
     try:
         assert process.stdout is not None
         pad = int(round(max(0.0, lead_s) * sr))
@@ -1198,6 +1220,31 @@ def stream_audio(
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+
+
+def can_stream_span(path: str, track: int = 0) -> bool:
+    """Whether a stretch from the middle of this track can be decoded exactly
+    where it sits (``stream_audio``'s ``span``): a container whose packets
+    carry their own timestamps, and a codec whose frames are all one length,
+    so the frame a seek lands on can be put back on the track's own grid.
+    Anything else is only exact counted from the top."""
+    try:
+        stat = os.stat(path)
+        reader = ffprobe_path()
+        info = _probed(path, stat.st_size, stat.st_mtime_ns, reader)
+        first_packet = _first_packet_s(path, int(track), stat.st_size, stat.st_mtime_ns, reader)
+    except (OSError, MediaError, IndexError):
+        return False
+    if not TIMESTAMPED_CONTAINERS.intersection((info.container_format or "").split(",")):
+        return False
+    stream = _stream_of(info, track)
+    codec = ((stream.codec if stream else info.audio_codec) or "").lower()
+    return codec in FIXED_FRAME_CODECS and first_packet is not None and math.isfinite(first_packet)
+
+
+def is_dts(path: str, track: int = 0) -> bool:
+    """Whether this track is DTS, whose core decodes alone (see ``load_audio``)."""
+    return _is_dts(path, track)
 
 
 def _run(

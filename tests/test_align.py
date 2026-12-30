@@ -410,6 +410,162 @@ def test_unrelated_files_are_an_error_from_either_planner():
         assert plan.error is not None and not plan.dub_segments
 
 
+def _encoded(ws, name: str, audio: np.ndarray, *codec: str) -> str:
+    """``audio`` written to a container, through FFmpeg."""
+    import subprocess
+
+    from audiosync.media import ffmpeg_path
+
+    sf.write(ws.path("source.wav"), audio, SR)
+    subprocess.run(
+        [ffmpeg_path(), "-y", "-loglevel", "error", "-i", ws.path("source.wav"), *codec, ws.path(name)],
+        check=True, capture_output=True,
+    )
+    return ws.path(name)
+
+
+def test_a_film_read_in_pieces_is_the_film_read_from_the_top():
+    """A two-hour track is decoded ten minutes at a time, side by side. The
+    pieces must be the samples a decode from the top gives, at the same
+    place: a piece one frame out is a 32 ms cut every ten minutes."""
+    from audiosync.align import pcm
+    from audiosync.media import probe
+
+    saved = pcm.PIECE_S, pcm.PIECED_FROM_S, pcm._seam_holds
+    with Workspace() as ws:
+        video, _dub = _film(95)
+        path = _encoded(ws, "film.mkv", video, "-c:a", "eac3", "-b:a", "640k")
+        info = probe(path)
+        whole = pcm._from_the_top(path, 0, None, None, False, info, False)
+        try:
+            pcm.PIECE_S, pcm.PIECED_FROM_S = 20.0, 60.0
+            pieces = pcm._in_pieces(path, 0, None, None, info, False)
+            try:
+                assert pieces.samples == whole.samples, f"{pieces.samples} samples in pieces, {whole.samples} from the top"
+                for which in ("mid", "side"):
+                    apart = np.abs(pieces.span(which, 0, whole.samples) - whole.span(which, 0, whole.samples)).max()
+                    assert apart * 32767.0 <= 16.0, f"{which} differs by {apart * 32767.0:.0f} steps of 16 bits"
+            finally:
+                pieces.close()
+            # A seam that does not hold is not papered over: the track is
+            # read from the top instead, and comes out the same.
+            pcm._seam_holds = lambda tail, head: False
+            try:
+                pcm._in_pieces(path, 0, None, None, info, False)
+                raise AssertionError("pieces with a broken seam were accepted")
+            except pcm._NotInPieces:
+                pass
+            with pcm.decode(path) as fallen:
+                assert fallen.samples == whole.samples
+        finally:
+            pcm.PIECE_S, pcm.PIECED_FROM_S, pcm._seam_holds = saved
+            whole.close()
+        # A stream with no timestamps to seek by cannot be read from the
+        # middle exactly, and is not tried.
+        raw = _encoded(ws, "film.ac3", video, "-c:a", "ac3", "-b:a", "192k", "-f", "ac3")
+        try:
+            pcm.PIECE_S, pcm.PIECED_FROM_S = 20.0, 60.0
+            try:
+                pcm._in_pieces(raw, 0, None, None, probe(raw), False)
+                raise AssertionError("a raw stream was read in pieces")
+            except pcm._NotInPieces:
+                pass
+        finally:
+            pcm.PIECE_S, pcm.PIECED_FROM_S = saved[0], saved[1]
+
+
+def test_anchors_a_minute_apart_still_tell_a_speed():
+    """A film's anchors are spread a minute apart, and 24 against 23.976
+    walks 63 ms between two of them: more than two anchors on one line were
+    once allowed to differ by, so the speed went unfound and the film was
+    laid as two thousand lags."""
+    walk = 0.001001
+    wide = [(1.0 + 63.0 * i, 0.1 + walk * 63.0 * i) for i in range(100)]
+    slope = mapper._slope(wide, 0.0005, 15.0)
+    assert slope is not None and abs(slope - walk) < 1e-7, slope
+    # ...and a cut between two of them is still a cut, not a walk.
+    cut = [(t, lag + (2.0 if t > 3000.0 else 0.0)) for t, lag in wide]
+    slope = mapper._slope(cut, 0.0005, 15.0)
+    assert slope is not None and abs(slope - walk) < 1e-7, slope
+    close = [(1.0 + 15.0 * i, 0.1 + (0.2 if i % 2 else 0.0)) for i in range(40)]
+    assert mapper._slope(close, 0.0005, 15.0) is None, "anchors 200 ms apart every 15 s were taken for a walk"
+
+
+def test_a_stretch_whose_lag_cannot_be_read_takes_the_lag_of_the_one_it_touches():
+    """A scene that shares only its bass with the video is read a third of
+    a millisecond either way, falls in two bins and was laid in pieces that
+    alternate between them."""
+    from audiosync.align.mapper import Stretch, _level_rough
+
+    class Ev:
+        fine_search = True
+
+        class tune:
+            lag_bin_s = 0.0005
+
+    def scene():
+        return [
+            Stretch(0.0, 120.0, 0.0),
+            Stretch(125.0, 162.5, -5.00041), Stretch(162.5, 177.7, -4.99989),
+            Stretch(177.7, 189.0, -5.00041), Stretch(189.0, 280.0, -5.00012),
+            Stretch(285.0, 400.0, -10.0),
+        ]
+
+    stretches = scene()
+    _level_rough(Ev, stretches, stretches[1:4])
+    assert [s.lag_s for s in stretches] == [0.0, -5.00012, -5.00012, -5.00012, -5.00012, -10.0], stretches
+    # None of them read: the longest stands for those beside it.
+    stretches = scene()
+    _level_rough(Ev, stretches, stretches[1:5])
+    assert [s.lag_s for s in stretches][1:5] == [-5.00012] * 4, stretches
+    # A real step, however small, between two stretches that were read is
+    # left alone, and so is a rough one further off than the search misreads.
+    stretches = [Stretch(0.0, 100.0, 0.0), Stretch(100.0, 200.0, 0.0008), Stretch(200.0, 300.0, 0.004)]
+    _level_rough(Ev, stretches, [stretches[2]])
+    assert [s.lag_s for s in stretches] == [0.0, 0.0008, 0.004], stretches
+    # Nor across a gap.
+    stretches = [Stretch(0.0, 100.0, 0.0), Stretch(103.0, 200.0, 0.0006)]
+    _level_rough(Ev, stretches, [stretches[1]])
+    assert stretches[1].lag_s == 0.0006, stretches
+
+
+def test_a_dub_slowed_with_its_pitch_kept_is_laid_by_its_windows_and_its_cut_found():
+    """Such a dub holds no lag for longer than a grain. Laid on lines of
+    exact lags it came back, after many minutes, as a dozen doubtful edits;
+    it is one speed and -- here -- one cut."""
+    import subprocess
+
+    from audiosync.media import ffmpeg_path
+
+    with Workspace() as ws:
+        video, dub_full = _film(400)
+        dub, _expected = _assemble(dub_full, [("org", 0, 200), ("org", 202, 400)])
+        sf.write(ws.path("org.wav"), video, SR)
+        sf.write(ws.path("cut.wav"), dub, SR)
+        subprocess.run(
+            [ffmpeg_path(), "-y", "-loglevel", "error", "-i", ws.path("cut.wav"),
+             "-af", "atempo=0.999000999", ws.path("dub.wav")],
+            check=True, capture_output=True,
+        )
+        mapping = _map(ws)
+        assert mapping.error is None, mapping.error
+        assert mapping.evidence == "grains", f"laid by its {mapping.evidence}\n{_describe(mapping)}"
+        assert abs(mapping.speed - 1000.0 / 1001.0) < 2e-6, f"speed {mapping.speed:.7f}"
+        assert 0.0 < mapping.wander_s < 0.06, mapping.wander_s
+        matched = mapping.matched
+        assert len(matched) == 2, _describe(mapping)
+        first, second = matched
+        assert abs(first.lag_s) < 0.03 and abs(second.lag_s - first.lag_s + 2.0) < 0.01, _describe(mapping)
+        assert abs(first.end_s - 200.0) < 0.3 and abs(second.start_s - 202.0) < 0.3, _describe(mapping)
+        assert first.start_s < 0.05 and abs(second.end_s - 400.0) < 0.5, _describe(mapping)
+
+        # The same film with nothing stretched is not mistaken for one.
+        sf.write(ws.path("dub.wav"), dub, SR)
+        mapping = _map(ws)
+        assert mapping.evidence == "waveform", mapping.evidence
+        _check(mapping, [(0.0, 200.0, 0.0), (202.0, 400.0, -2.0)])
+
+
 def test_a_decoded_track_leaves_nothing_behind():
     with Workspace() as ws:
         video, dub_full = _film(20)

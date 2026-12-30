@@ -26,6 +26,7 @@ lag``, the convention of ``dubplan.scores.Block.offset_s``.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -445,19 +446,26 @@ class Waves:
         self.levels = Levels()
         self._floor: Dict[Tuple[str, str], float] = {}
         self._coarse_native: Dict[Tuple[str, str], np.ndarray] = {}
-        for name, pcm in (("video", video), ("dub", dub)):
-            for channel in self.channels:
-                source = pcm.side if channel == "side" else pcm.mid
-                rough = _decimate(source, COARSE_DIV)
-                whole = pcm.side_rms if channel == "side" else pcm.mid_rms
-                self._floor[(name, channel)] = LEVEL_FLOOR_SHARE * whole + 1.0
-                if channel == "mid":
-                    self.levels.add(name, rough, pcm.mid_rms / np.sqrt(COARSE_DIV))
-                else:
-                    self.levels.add_side(name, rough)
-                self._coarse_native[(name, channel)] = level(
-                    rough, int(LEVEL_SPAN_S * COARSE_SR), LEVEL_FLOOR_SHARE * whole / np.sqrt(COARSE_DIV) + 0.5
-                )
+
+        def prepare(name: str, pcm: Pcm, channel: str) -> None:
+            source = pcm.side if channel == "side" else pcm.mid
+            rough = _decimate(source, COARSE_DIV)
+            whole = pcm.side_rms if channel == "side" else pcm.mid_rms
+            self._floor[(name, channel)] = LEVEL_FLOOR_SHARE * whole + 1.0
+            if channel == "mid":
+                self.levels.add(name, rough, pcm.mid_rms / np.sqrt(COARSE_DIV))
+            else:
+                self.levels.add_side(name, rough)
+            self._coarse_native[(name, channel)] = level(
+                rough, int(LEVEL_SPAN_S * COARSE_SR), LEVEL_FLOOR_SHARE * whole / np.sqrt(COARSE_DIV) + 0.5
+            )
+
+        # Each signal of each track by itself, side by side: over a film
+        # this is a second of arithmetic on four arrays that share nothing.
+        todo = [(name, pcm, channel) for name, pcm in (("video", video), ("dub", dub)) for channel in self.channels]
+        with ThreadPoolExecutor(max_workers=len(todo)) as pool:
+            for job in [pool.submit(prepare, *each) for each in todo]:
+                job.result()
         self._coarse_dub: Dict[str, np.ndarray] = {}
         self.speed = 0.0
         self.set_speed(speed)

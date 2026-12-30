@@ -538,6 +538,108 @@ def test_progress_reaches_completion():
     assert len(set(seen)) > 2, f"progress was not granular: {sorted(set(seen))}"
 
 
+def _speed_survey(offsets_off_the_line, pitch_kept=False, speed=1000.0 / 1001.0):
+    """A survey of six windows of a dub at 23.976 against a video at 24, each
+    this many milliseconds off the conversion's own line."""
+    from audiosync.analyze import PairResult, WindowResult
+    from audiosync.correlate import OffsetEstimate
+    from audiosync.framerate import RateDiagnosis
+
+    drift = (1.0 / speed - 1.0) * 1000.0
+    result = PairResult("video.mkv", "dub.eac3")
+    result.window_s = 45.0
+    for index, off in enumerate(offsets_off_the_line):
+        position = 5.0 + 1500.0 * index
+        result.windows.append(WindowResult(
+            position, OffsetEstimate(100.0 + drift * position + off, 0.9, 500.0, confirmed=True)))
+    result.delay_at_start_ms = result.delay_ms = 100.0
+    result.drift_ms_per_s = drift
+    result.confidence = 0.99
+    result.pitch_kept = pitch_kept
+    result.speed_compensation = 1.0 if pitch_kept else speed
+    result.rate_diagnosis = RateDiagnosis(drift, speed, 23.976, 24.0, is_rate_mismatch=True)
+    return result
+
+
+def test_one_steady_speed_is_the_surveys_to_answer_and_a_cut_in_it_is_not():
+    """A film at 24 against 23.976 went to the whole timeline for being "not
+    one delay": a minute and a half to say what six windows on one line had
+    said in two seconds."""
+    from audiosync.analyze import _survey_is_clean
+
+    assert _survey_is_clean(_speed_survey([0.0, 2.0, -3.0, 1.0, 4.0, -2.0]))
+    # A second lost after the third window: everything past it is off the line.
+    assert not _survey_is_clean(_speed_survey([0.0, 2.0, -3.0, -1000.0, -998.0, -1001.0]))
+    # With the speed taken off the windows sit as close as one delay's do...
+    assert not _survey_is_clean(_speed_survey([0.0, 30.0, -25.0, 10.0, 28.0, -30.0]))
+    # ...and a dub whose pitch was kept scatters a frame without being cut.
+    assert _survey_is_clean(_speed_survey([0.0, 30.0, -25.0, 10.0, 28.0, -30.0], pitch_kept=True))
+    assert not _survey_is_clean(_speed_survey([0.0, 30.0, -25.0, -1000.0, -990.0, -1010.0], pitch_kept=True))
+    # Three windows cannot tell a line from a line with a step in it.
+    few = _speed_survey([0.0, 2.0, -3.0])
+    assert not _survey_is_clean(few)
+
+
+def test_a_pitch_kept_dubs_start_is_read_from_short_windows():
+    """Its long windows each read the dub somewhere in their own 45 ms of
+    drift, and the delay they added up to was 13 ms out on a real film."""
+    from audiosync.analyze import PITCH_KEPT_WINDOW_S, _drift_for, _settle_pitch_kept
+    from audiosync.correlate import OffsetEstimate
+    from audiosync.media import MediaError
+
+    speed = 1000.0 / 1001.0
+    drift = _drift_for(speed)
+    asked = []
+
+    def short(position_s, expect_ms):
+        asked.append((position_s, expect_ms))
+        # The dub truly starts 92 ms late; a short window reads its middle.
+        return OffsetEstimate(92.0 + drift * (position_s + PITCH_KEPT_WINDOW_S / 2.0), 0.9, 500.0, confirmed=True)
+
+    result = _speed_survey([8.0, 30.0, -5.0, 20.0, 25.0, 12.0], pitch_kept=True)
+    result.delay_at_start_ms = result.delay_ms = 105.0
+    _settle_pitch_kept(result, short)
+    assert abs(result.delay_at_start_ms - 92.0) < 0.01, result.delay_at_start_ms
+    assert abs(result.delay_ms - 92.0) < 0.01, "the delay did not move with its start"
+    assert len(asked) == 6 and abs(asked[0][0] - (5.0 + (45.0 - PITCH_KEPT_WINDOW_S) / 2.0)) < 1e-9, asked[:1]
+    assert abs(asked[0][1] - (105.0 + drift * asked[0][0])) < 0.01, "a short window was not asked where the line is"
+
+    # Short windows that disagree, or cannot be read, leave the survey's figure.
+    for reader in (
+        lambda position_s, expect_ms: OffsetEstimate(drift * position_s + 40.0 * (position_s % 7), 0.9, 500.0, confirmed=True),
+        lambda position_s, expect_ms: OffsetEstimate(92.0 + drift * position_s, 0.9, 500.0),
+        lambda position_s, expect_ms: (_ for _ in ()).throw(MediaError("unreadable")),
+    ):
+        result = _speed_survey([8.0, 30.0, -5.0, 20.0, 25.0, 12.0], pitch_kept=True)
+        result.delay_at_start_ms = result.delay_ms = 105.0
+        _settle_pitch_kept(result, reader)
+        assert result.delay_at_start_ms == 105.0, result.delay_at_start_ms
+
+
+def test_two_windows_that_point_to_a_speed_are_tried_at_it_before_the_rest_are_read():
+    from audiosync.analyze import ANALYSIS_SR, WindowResult, _hinted_rate, _settled_at
+    from audiosync.correlate import OffsetEstimate
+
+    def windows(offsets, confirmed=False, step_s=1500.0):
+        return [
+            WindowResult(5.0 + step_s * i, OffsetEstimate(offset, 0.9, 500.0, confirmed=confirmed))
+            for i, offset in enumerate(offsets)
+        ]
+
+    # 24 against 23.976 walks 1.001 ms a second: a second and a half by the next window.
+    hinted = _hinted_rate(windows([105.0, 105.0 + 1501.5]))
+    assert hinted is not None and hinted != ANALYSIS_SR, hinted
+    # One delay, a walk no conversion makes, and windows already sharp as
+    # they are (a pitch-kept dub, which a speed taken off would only smear).
+    assert _hinted_rate(windows([105.0, 106.0])) is None
+    assert _hinted_rate(windows([105.0, 105.0 + 400.0])) is None
+    assert _hinted_rate(windows([105.0, 105.0 + 1501.5], confirmed=True)) is None
+    speed = 1000.0 / 1001.0
+    assert _settled_at(windows([100.0, 101.0, 99.5], confirmed=True, step_s=0.0), speed)
+    assert not _settled_at(windows([100.0, 101.0, 99.5]), speed), "unconfirmed windows settled a speed"
+    assert not _settled_at(windows([100.0, 180.0, 99.5], confirmed=True, step_s=0.0), speed)
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
