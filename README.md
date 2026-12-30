@@ -65,10 +65,23 @@ that cancels it exactly.
 A pair that is one conversion from start to end is answered by the six windows
 that found it, in a couple of seconds for a two-hour film: their offsets lie on
 one line, and a cut anywhere would have moved every window after it off that
-line. Only a pair that is not one delay or one speed is read end to end. A dub
-whose speed was changed *with its pitch kept* holds no offset for longer than a
-few hundredths of a second, so it is reported to within a few milliseconds and
-not to the sample, and says so.
+line.
+
+A pair that is neither one delay nor one speed is asked about in one of two
+ways. With the **whole-timeline check** on, both files are read end to end and
+every cut is placed to the millisecond. A track cannot be read out of a film
+without reading the film, so on a Blu-ray remux from a hard disk that is
+minutes a pair. With it off, the windows are asked themselves
+(`audiosync/spots.py`): each one the waveforms confirmed is right to a fraction
+of a millisecond, so where two of them disagree there is a cut between them,
+and short windows placed between those close in on it. Three cuts in a two-hour
+film take about two seconds, a tenth of the film's bytes, and are each placed
+to within about fifteen seconds. The delay is the same either way: the one
+before the first cut. MkvBatchMux measures this second way.
+
+A dub whose speed was changed *with its pitch kept* holds no offset for longer
+than a few hundredths of a second, so it is reported to within a few
+milliseconds and not to the sample, and says so.
 
 Drift larger than any standard conversion can produce (beyond ~45 ms/s) means
 something else: the files contain different material. Those are reported as

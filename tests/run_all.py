@@ -20,6 +20,7 @@ MODULES = [
     "test_correlate",
     "test_media",
     "test_analyze",
+    "test_spots",
     "test_segments",
     "test_matching",
     "test_framerate",

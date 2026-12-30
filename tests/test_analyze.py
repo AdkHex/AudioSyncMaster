@@ -1190,6 +1190,104 @@ def test_a_cut_resting_on_one_window_settles_the_delay_either_way():
     assert off.delay_ms == on.delay_ms == 3000.0 and off.delay_at_start_ms == 3000.0, (off.delay_ms, on.delay_ms)
 
 
+def _confirmed_pair(offset_at, **options):
+    """``analyze_pair`` over a two-hour film whose windows the waveforms
+    confirm wherever ``offset_at(start, end)`` gives an offset, and which
+    find nothing where it gives None or one outside their search. Returns the
+    result and the windows asked for."""
+    import shutil  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import audiosync.analyze as analyze  # noqa: PLC0415
+    from audiosync.correlate import NO_PEAK, OffsetEstimate  # noqa: PLC0415
+
+    asked = []
+
+    def scripted(primary, secondary, position, length, reach, token, one=0, other=0, rate=16000, expect_ms=None, **_):
+        asked.append((position, length))
+        speed = rate / 16000.0
+        offset = offset_at(position, position + length)
+        near = offset is not None and (
+            abs(offset) <= reach if expect_ms is None
+            else abs(analyze._compensated_ms(position, offset, speed) - expect_ms) <= analyze.NARROW_SEARCH_MS)
+        return OffsetEstimate(offset, 1.0, 500.0, confirmed=True) if near else OffsetEstimate(None, 0.0, 1.0, NO_PEAK)
+
+    stream = SimpleNamespace(codec="flac", sample_rate=48000)
+    info = SimpleNamespace(
+        duration=7600.0, fps=24.0, has_audio=True, audio_tracks=[stream], audio_codec="flac", sample_rate=48000,
+        container_format="matroska")
+    kept = analyze._measure_window, analyze.probe, analyze._Reads.ahead, analyze._Reads.warm
+    root = tempfile.mkdtemp(prefix="audiosync-confirmed-")
+    analyze._measure_window, analyze.probe = scripted, lambda path, token=None: info
+    analyze._Reads.ahead, analyze._Reads.warm = lambda *a, **k: None, lambda self: lambda: None
+    try:
+        paths = [os.path.join(root, name) for name in ("video.mkv", "dub.mka")]
+        for path in paths:
+            open(path, "wb").close()
+        result = analyze_pair(*paths, timeline=False, **options)
+    finally:
+        analyze._measure_window, analyze.probe, analyze._Reads.ahead, analyze._Reads.warm = kept
+        shutil.rmtree(root, ignore_errors=True)
+    return result, asked
+
+
+def test_a_film_cut_in_three_places_is_not_one_delay_at_a_hundred_percent():
+    """Six windows, every one confirmed, that read 350, -150, -150, -1150,
+    -150 and -150 ms: the majority was reported as the delay, 500 ms from the
+    truth, at 100% and with nothing said, because the rest were trimmed as
+    strays."""
+    def offset_at(start, end):
+        return 350.0 - 500.0 * (start >= 1450.0) - 1000.0 * (start >= 3900.0) + 1000.0 * (start >= 5900.0)
+
+    on, asked = _confirmed_pair(offset_at)
+    assert on.error is None and abs(on.delay_ms - 350.0) < 0.01 and abs(on.delay_at_start_ms - 350.0) < 0.01, on.delay_ms
+    assert [round(e["jumpMs"]) for e in on.edits] == [-500, -1000, 1000], on.edits
+    for edit, truth in zip(on.edits, (1450.0, 3900.0, 5900.0)):
+        assert abs(edit["videoS"] - truth) <= edit["uncertaintyS"] + 1.0 and edit["uncertaintyS"] < 16.0, edit
+    told = on.to_dict()
+    assert told["isLikelyCut"] and told["cutCount"] == 3 and told["isMinorCuts"] and not told["isRateMismatch"]
+    # From the samples, and said so: no plan of the whole film comes with it.
+    assert told["method"] == "survey" and told["timeline"] is None
+    assert sum(length for _, length in asked) < 900.0, "more was read than a few minutes of the film"
+
+    off, _ = _confirmed_pair(offset_at, find_cuts=False)
+    assert off.delay_ms == on.delay_ms and off.delay_at_start_ms == on.delay_at_start_ms
+    assert not off.is_likely_cut and any("2 more times" in w for w in off.warnings), off.warnings
+
+
+def test_a_cut_in_a_film_at_another_speed_keeps_both_apart():
+    speed = 1000.0 / 1001.0
+
+    def offset_at(start, end):
+        return ((start + (0.1 if start < 3000.0 else -0.9)) / speed - start) * 1000.0
+
+    result, _ = _confirmed_pair(offset_at)
+    assert result.is_rate_mismatch and abs(result.drift_ms_per_s - 1.0) < 1e-6, result.drift_ms_per_s
+    assert abs(result.delay_at_start_ms - 100.1) < 0.1, result.delay_at_start_ms
+    assert len(result.edits) == 1 and abs(result.edits[0]["jumpMs"] + 1000.0) < 1.0, result.edits
+    assert result.rate_guide["named"] and not result.is_minor_cuts
+
+
+def test_a_scene_longer_than_the_search_does_not_pass_unsaid():
+    """Four minutes missing near the end put the last window outside the
+    search, which found nothing there: one delay, 100%, no word of it."""
+    def offset_at(start, end):
+        return 350.0 if end <= 6800.0 else -239650.0 if start >= 7040.0 else None
+
+    result, _ = _confirmed_pair(offset_at, wide_ms=300000.0)
+    assert abs(result.delay_ms - 350.0) < 1e-6 and result.is_likely_cut and not result.is_minor_cuts
+    assert abs(result.edits[0]["jumpMs"] + 240000.0) < 1.0 and abs(result.edits[0]["videoS"] - 6800.0) < 30.0, result.edits
+
+    # Nothing there at all is other credits: no cut, and said with where from.
+    credits, _ = _confirmed_pair(lambda start, end: 350.0 if end <= 7000.0 else None, wide_ms=300000.0)
+    assert abs(credits.delay_ms - 350.0) < 1e-6 and not credits.is_likely_cut
+    assert any("After about 1:5" in w for w in credits.warnings), credits.warnings
+    # The last seconds are not worth a word.
+    whole, _ = _confirmed_pair(lambda start, end: 350.0 if end <= 7570.0 else None, wide_ms=300000.0)
+    assert abs(whole.delay_ms - 350.0) < 1e-6 and not whole.warnings, whole.warnings
+
+
 def test_one_offset_is_one_number():
     """Where nothing drifts, the delay an app shows and the delay an app
     applies are the same number: read off a line fitted through scatter, the

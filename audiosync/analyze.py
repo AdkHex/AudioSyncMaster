@@ -52,7 +52,8 @@ from .framerate import (
     speed_ratio_for,
 )
 from .media import Cancelled, CancellationToken, MediaError, load_audio, probe, track_lead_s
-from .segments import Step, find_step
+from .segments import MIN_STEP_MS, Step, find_step
+from .spots import PROBE_S, Level, Read, change_between, follow, lay, off_clock, on_clock, speed_of, starts_at
 
 ANALYSIS_SR = 16000
 
@@ -371,6 +372,20 @@ starts; fewer than STEADY_SPEED_MIN_WINDOWS of them and the survey's own
 figure stands."""
 
 ABSENT_SHARE = 1.0 / 3.0
+
+# How close two windows the waveforms confirmed read when they read one offset,
+# with the pair's speed taken off (see ``spots``). They agree to a fraction of
+# a millisecond; the smallest cut there is, a frame, is 33 ms or more.
+SPOT_LEVEL_MS = MIN_STEP_MS
+
+# A stretch at either end of the film that no window found the dub in is said
+# once it is this long. Under it is a logo or the last of the credits.
+SPOT_UNREAD_S = 60.0
+
+# How many places in the first stretch of a pitch-kept dub are asked where it
+# starts, and how many of them have to agree.
+SPOT_STARTS = 5
+SPOT_STARTS_AGREE = 3
 
 # Where the survey's progress ends and the timeline's begins, when it may run.
 TIMELINE_PROGRESS_FROM = 60
@@ -805,6 +820,7 @@ def analyze_pair(
         after it if that is not clean."""
         return _analyze(
             primary_path, secondary_path, prefer_fast=False, timeline=timeline, progress=bar, expect_ms=offset_ms,
+            reach_ms=wide_ms,
             max_offset_ms=max(max_offset_ms, abs(offset_ms) + FAST_VERIFY_MARGIN_S * 1000.0), **options,
         )
 
@@ -861,7 +877,7 @@ def analyze_pair(
 
     first = _analyze(
         primary_path, secondary_path, max_offset_ms=max_offset_ms, prefer_fast=prefer_fast, timeline=timeline,
-        progress=bar, otherwise=elsewhere, **options,
+        progress=bar, otherwise=elsewhere, reach_ms=wide_ms, **options,
     )
     if not again:
         return first
@@ -900,6 +916,7 @@ def _analyze(
     find_speed: bool = True,
     otherwise: Optional[Callable[["PairResult"], Optional["PairResult"]]] = None,
     expect_ms: Optional[float] = None,
+    reach_ms: Optional[float] = None,
 ) -> PairResult:
     """One pass over a pair: the survey, and the whole timeline after it
     where the survey is not clean.
@@ -937,6 +954,9 @@ def _analyze(
             video the dub has audio for, and each is looked for beside that
             offset first, as the windows after the first always are, and
             given the full range only if it is not there.
+        reach_ms: how far the dub is looked for past a point where the windows
+            stop finding it, when that is further than ``max_offset_ms``: a
+            scene of minutes one version lacks carries it out of the search.
     """
     result = PairResult(
         primary_path,
@@ -1171,6 +1191,12 @@ def _analyze(
             reads.forget_dub()
             return length, measured, searched
 
+        # What the survey is not one delay for is asked of the windows
+        # themselves and a few short ones between them (see ``_lay_by_spots``).
+        # A caller that has the timeline read gets the same from that, to the
+        # millisecond and at the price of reading both files.
+        by_spots = not prefer_fast and not timeline and cut_probes > 0
+
         report(5)
         looked_up()
         result.search_ms = max_offset_ms
@@ -1207,7 +1233,7 @@ def _analyze(
                 secondary_rate, stop=points_to_a_speed if find_speed and expect_ms is None else None)
             if hinted[0] is not None:
                 trial_window, trial, trial_search = sweep(hinted[0], 30, 80)
-                if _settled_at(trial, hinted[0] / ANALYSIS_SR):
+                if _settled_at(trial, hinted[0] / ANALYSIS_SR, but_for_cuts=by_spots):
                     secondary_rate, effective_window, windows, result.search_ms = hinted[0], trial_window, trial, trial_search
                 else:
                     effective_window, windows, result.search_ms = sweep(secondary_rate)
@@ -1272,6 +1298,28 @@ def _analyze(
         # a setting. The delay is then the one before the step, as it is with
         # the check on, and a note says so.
         step = settle(_reconcile(result))
+
+        def spots() -> bool:
+            return _lay_by_spots(
+                result, secondary_rate, find_speed,
+                at_speed=lambda rate: sweep(rate, 80, 88)[1],
+                measure=lambda position_s, length_s, expect, rate, reach: _measure_window(
+                    primary_path, secondary_path, position_s, length_s,
+                    # An offset already found is looked for where it is,
+                    # however far out that was.
+                    reach or (max_offset_ms if expect is None else max(reach_ms or 0.0, max_offset_ms)), token,
+                    primary_track, secondary_track, rate, expect_ms=expect, reads=reads,
+                ),
+                reach_ms=max(reach_ms or 0.0, max_offset_ms), locate=find_cuts,
+            )
+
+        if by_spots and _windows_disagree(result) and spots():
+            report(95)
+            if not find_cuts:
+                _say_cuts_as_a_note(result)
+            if progress:
+                progress(100)
+            return result
 
         # A steady drift the windows measured through is a speed difference
         # they were smeared by: at 24 against 23.976 a 45 s window slides 45 ms
@@ -1354,12 +1402,21 @@ def _analyze(
                     True if _survey_is_one_speed(result) else None,
                     offset_ms=result.delay_at_start_ms * speed, sample_rate=result.secondary_sample_rate,
                 )
-        # The timeline reads both tracks whole; the survey's windows are done with.
-        reads.close()
-        if not _survey_is_clean(result):
+        clean = _survey_is_clean(result)
+        if clean or not by_spots:
+            # The timeline reads both tracks whole; the survey's windows are
+            # done with.
+            reads.close()
+        if not clean:
             instead = otherwise(result) if otherwise else None
             if instead is not None:
                 return instead
+            if by_spots and result.cut is None and spots():
+                if not find_cuts:
+                    _say_cuts_as_a_note(result)
+                if progress:
+                    progress(100)
+                return result
             measured = timeline and _measure_timeline(
                 result, primary_path, secondary_path, max_offset_ms, token,
                 primary_track, secondary_track,
@@ -1546,6 +1603,248 @@ def _absent_note(survey: PairResult, offset_ms: float) -> str:
         f"The dub has no audio for {' and '.join(parts) or 'part'} of the video (a recap, a logo, an intro or "
         "credits it lacks), so the delay was measured on the rest."
     )
+
+
+def _windows_disagree(result: PairResult) -> bool:
+    """Whether windows the waveforms confirmed read different offsets that no
+    drift accounts for.
+
+    Each of them is right to a fraction of a millisecond, so this is a dub
+    that leaves the video. The survey's model is fitted by leaving some of
+    them out: a film cut in three places came back as one delay at 100%, 500
+    ms from the truth, the windows that said otherwise trimmed as strays.
+    """
+    confirmed = [w for w in result.windows if w.usable and w.estimate.confirmed]
+    if len(confirmed) < MIN_USABLE_WINDOWS or 2 * len(confirmed) <= len(result.windows):
+        return False
+    offsets = np.array([w.estimate.delay_ms for w in confirmed])
+    if float(np.ptp(offsets)) <= SPOT_LEVEL_MS:
+        return False
+    positions = np.array([w.position_s for w in confirmed])
+    slope, intercept = _robust_line(positions, offsets)
+    return bool(np.max(np.abs(offsets - (slope * positions + intercept))) > STEADY_SPEED_SCATTER_MS) or abs(
+        slope) <= DRIFT_SIGNIFICANT_MS_PER_S
+
+
+def _lay_by_spots(
+    result: PairResult,
+    rate: int,
+    find_speed: bool,
+    at_speed: Callable[[int], List[WindowResult]],
+    measure: Callable[[float, float, Optional[float], int, Optional[float]], OffsetEstimate],
+    reach_ms: float,
+    locate: bool = True,
+) -> bool:
+    """Say where the dub leaves the video from the survey's own windows and a
+    few short ones between them, without reading either file end to end.
+
+    The windows are put on one clock first: the speed most neighbours agree
+    at. What still differs is cuts, and each is closed in on by ``spots.lay``.
+    Where the survey stops finding the dub before the film ends, or starts
+    after it begins, the last such window is asked again over ``reach_ms``: a
+    scene of minutes that one version lacks puts the rest of the film outside
+    the survey's search, and it was then reported as one delay with nothing
+    said.
+
+    Args:
+        rate: the decode rate the result's windows were measured at.
+        at_speed: the survey again at another decode rate.
+        measure: one window: (position, length, expected offset or None,
+            decode rate, how far to search or None for as far as asked).
+        locate: close in on each cut. False, with the cut check off, asks only
+            what the delay rests on: whether an offset one window read is one.
+
+    Returns:
+        Whether the result now says where the cuts are. False leaves it as it
+        was but for a warning about a stretch nothing was found in.
+    """
+    def confirmed(windows: List[WindowResult]) -> List[WindowResult]:
+        return sorted((w for w in windows if w.usable and w.estimate.confirmed), key=lambda w: w.position_s)
+
+    windows = result.windows
+    found = confirmed(windows)
+    length = result.window_s or 0.0
+    if not found or not length:
+        return False
+    speed = rate / ANALYSIS_SR
+    tolerance = SPOT_LEVEL_MS
+    pitch_kept = result.pitch_kept
+    exact = {float(ratio): ratio for ratio in STANDARD_RATIOS}
+    if find_speed and rate == ANALYSIS_SR:
+        speed = speed_of(
+            [(w.position_s, w.estimate.delay_ms) for w in found], 1.0, list(exact), STEADY_SPEED_SCATTER_MS
+        )
+        if speed != 1.0:
+            # Sharp once the speed is taken off, or -- the pitch kept -- only
+            # as it is, a frame either side of the line.
+            trial_rate = int(round(ANALYSIS_SR * speed))
+            trial = at_speed(trial_rate)
+            levels = [on_clock(w.position_s, w.estimate.delay_ms, speed) for w in confirmed(trial)]
+            close = sum(1 for a, b in zip(levels, levels[1:]) if abs(b - a) <= AGREEMENT_MS)
+            if len(levels) >= len(found) and 2 * close > len(levels) - 1:
+                rate, windows, found = trial_rate, trial, confirmed(trial)
+            else:
+                pitch_kept, tolerance = True, STEADY_SPEED_SCATTER_MS
+    elif speed != 1.0:
+        # The rate is a whole number of samples a second; the speed is not.
+        speed = min(exact, key=lambda ratio: abs(ratio - speed)) if any(
+            int(round(ANALYSIS_SR * ratio)) == rate for ratio in exact) else speed
+    at_rate = rate / ANALYSIS_SR
+    # Shorter than a survey window, as ``_localize_cut``'s are, since a change
+    # is placed no closer than the window that reads it.
+    probe_s = max(2.0, min(PROBE_S, length / 3.0))
+
+    def read(position: float, span: float, expect: Optional[float], reach: Optional[float] = None) -> Optional[Read]:
+        """One window, on the pair's clock. ``expect`` is on it too."""
+        if expect is not None:
+            native = off_clock(position, expect, speed)
+            expect = _compensated_ms(position, native, at_rate)
+        try:
+            estimate = measure(position, span, expect, rate, reach)
+        except MediaError:
+            return None
+        if not (estimate.matched and estimate.confirmed):
+            return None
+        return Read(position, span, on_clock(position, estimate.delay_ms, speed))
+
+    def probe(position: float, one: float, other: float, anywhere: bool) -> Optional[Read]:
+        # One narrowed search takes in both offsets when they are close; far
+        # apart, each is asked for, and then anywhere the user would look.
+        near = [(one + other) / 2.0] if abs(other - one) < NARROW_SEARCH_MS else [one, other]
+        for expect in (*near, None) if anywhere else near:
+            answer = read(position, probe_s, expect)
+            if answer is not None:
+                return replace(answer, asked=True)
+        return None
+
+    reads = [Read(w.position_s, length, on_clock(w.position_s, w.estimate.delay_ms, speed)) for w in found]
+    ordered = sorted(windows, key=lambda w: w.position_s)
+    silent = {id(w) for w in ordered if w.estimate.reason in (SILENT_PRIMARY, SILENT_SECONDARY)}
+    unread = []
+    for run, edge in ((ordered[::-1], reads[-1]), (ordered, reads[0])):
+        lost = []
+        for window in run:
+            if window.usable and (
+                window.estimate.confirmed
+                or abs(on_clock(window.position_s, window.estimate.delay_ms, speed) - edge.offset_ms) <= tolerance
+            ):
+                break
+            if window.estimate.reason not in (SILENT_PRIMARY, SILENT_SECONDARY):
+                lost.append(window)
+        # From the far end in: the further out, the more of the film the
+        # answer speaks for. Three at the most, since each is a long search.
+        asked = [lost[at] for at in sorted({0, len(lost) // 2, len(lost) - 1})] if lost else []
+        answer = next(filter(None, (read(w.position_s, length, None, reach_ms) for w in asked)), None)
+        if answer is not None:
+            reads.append(answer)
+        elif lost:
+            unread.append((edge, lost[-1]))
+    levels = lay(reads, probe, probe_s, tolerance, locate)
+    for edge, window in unread:
+        last = follow(edge, window.position_s, lambda at: read(at, probe_s, edge.offset_ms), probe_s, tolerance)
+        later = window.position_s > edge.position_s
+        rest_s = (result.primary_duration_s or last.end_s) - last.end_s if later else last.position_s
+        if rest_s < SPOT_UNREAD_S:
+            continue
+        result.warnings.append(
+            (f"After about {_clock_of(last.end_s)}" if later else f"Before about {_clock_of(last.position_s)}")
+            + " no sample found the dub in the video: other credits, a logo, or a scene re-edited there. "
+            "The delay is not confirmed for that part; check a scene in it."
+        )
+    if len(levels) < 2:
+        return False
+
+    if pitch_kept:
+        start = _pitch_kept_start(levels[0].survey, speed, read)
+        if start is not None:
+            moved = start - levels[0].survey.offset_ms
+            levels = [Level([replace(r, offset_ms=r.offset_ms + moved) for r in level.reads]) for level in levels]
+
+    from .dubplan.plan import DubSyncPlan, Segment
+
+    started = levels[0].survey.offset_ms if pitch_kept else starts_at(levels[0].survey)
+    segments = []
+    opens = 0.0
+    for index, level in enumerate(levels):
+        closes = result.primary_duration_s or level.reads[-1].end_s
+        if index + 1 < len(levels):
+            earliest, latest = change_between(level, levels[index + 1])
+            closes = (earliest + latest) / 2.0
+        offset_s = (level.offset_ms if index else started) / 1000.0
+        segments.append(Segment("dub", opens, closes, opens + offset_s, offset_s, match=1.0))
+        if index + 1 < len(levels):
+            segments.append(Segment("fill", closes, closes, closes, uncertainty_s=(latest - earliest) / 2.0))
+        opens = closes
+    plan = DubSyncPlan(
+        result.primary_path, result.secondary_path, speed=speed, video_duration_s=result.primary_duration_s or 0.0,
+        dub_duration_s=result.secondary_duration_s or 0.0, video_fps=result.primary_fps,
+        rate_confirmed=True if speed != 1.0 else None, segments=segments,
+    )
+    warned = list(result.warnings)
+    _apply_timeline(result, plan)
+    # Said as what it is: the samples' answer, not a plan of the whole film.
+    result.method, result.timeline, result.timeline_description = "survey", None, None
+    result.warnings = warned
+    result.windows, result.pitch_kept = windows, pitch_kept
+    earliest, latest = change_between(levels[0], levels[1])
+    result.cut = Step(
+        before_ms=levels[0].offset_ms - result.codec_delay_ms, after_ms=levels[1].offset_ms - result.codec_delay_ms,
+        split_position_s=(earliest + latest) / 2.0, earliest_s=earliest, latest_s=latest, levels=len(levels),
+    )
+    result.agreeing_windows = 0
+    sure = []
+    for window in windows:
+        window.agrees = None if not window.usable else False
+        if window.usable:
+            at = on_clock(window.position_s, window.estimate.delay_ms, speed)
+            level = next(lv for lv in reversed(levels) if lv is levels[0] or lv.reads[0].position_s <= window.position_s)
+            window.agrees = abs(at - level.offset_ms) <= tolerance
+        if window.agrees:
+            result.agreeing_windows += 1
+            sure.append(window.estimate.confidence)
+    result.confidence = float(np.mean(sure)) if sure else 0.0
+    return True
+
+
+def _pitch_kept_start(
+    first: Level, speed: float, read: Callable[[float, float, Optional[float]], Optional[Read]]
+) -> Optional[float]:
+    """Where a dub whose pitch was kept sits before its first cut, from short
+    windows (see ``PITCH_KEPT_WINDOW_S``): the survey's long ones are each out
+    by however far into them the moment they locked onto was."""
+    opens, closes = first.reads[0].position_s, first.reads[-1].end_s - PITCH_KEPT_WINDOW_S
+    if closes <= opens:
+        return None
+    starts = []
+    for position in np.linspace(opens, closes, SPOT_STARTS):
+        answer = read(float(position), PITCH_KEPT_WINDOW_S, first.offset_ms)
+        if answer is not None:
+            # The window reads the dub about its own middle.
+            native = off_clock(answer.position_s, answer.offset_ms, speed)
+            starts.append(on_clock(answer.position_s + PITCH_KEPT_WINDOW_S / 2.0, native, speed))
+    if not starts:
+        return None
+    middle = float(np.median(starts))
+    agreeing = [value for value in starts if abs(value - middle) <= PITCH_KEPT_AGREE_MS]
+    return middle if len(agreeing) >= SPOT_STARTS_AGREE else None
+
+
+def _say_cuts_as_a_note(result: PairResult) -> None:
+    """With the cut check off no cut is reported, but the delay still rests on
+    the part before the first one, and that is said."""
+    if not result.edits:
+        return
+    first = result.edits[0]
+    more = len(result.edits) - 1
+    result.warnings.append(
+        f"The offset changes by {first['jumpMs'] / 1000.0:+.3f} s at about {_clock_of(first['videoS'])}"
+        f"{f', and {more} more time' + ('s' if more > 1 else '') + ' after that' if more else ''}, so the delay "
+        "aligns only the part before it. The cut check lists where."
+    )
+    result.edits, result.cut = [], None
+    if result.rate_diagnosis is not None:
+        result.rate_diagnosis = replace(
+            result.rate_diagnosis, is_likely_cut=False, cut_position_s=None, cut_magnitude_ms=None)
 
 
 def _measure_timeline(
@@ -2463,10 +2762,22 @@ def _hinted_rate(measured: List[WindowResult]) -> Optional[int]:
     return None if rate == ANALYSIS_SR else rate
 
 
-def _settled_at(trial: List[WindowResult], speed: float) -> bool:
+def _settled_at(trial: List[WindowResult], speed: float, but_for_cuts: bool = False) -> bool:
     """Whether a sweep at a hinted speed is the pair measured: every window
     found, every one confirmed by the waveforms, all at one offset on that
-    speed's clock."""
+    speed's clock.
+
+    ``but_for_cuts`` settles for the speed alone, where what the windows then
+    disagree on is looked into (``_lay_by_spots``): three neighbours or more
+    at one offset, and most of them, which no other speed would have.
+    """
+    if but_for_cuts:
+        offsets = [
+            _compensated_ms(w.position_s, w.estimate.delay_ms, speed)
+            for w in trial if w.usable and w.estimate.confirmed
+        ]
+        holding = sum(1 for a, b in zip(offsets, offsets[1:]) if abs(b - a) <= NARROW_AGREEMENT_MS)
+        return holding >= 3 and 2 * holding > len(trial) - 1
     if not trial or not all(w.usable and w.estimate.confirmed for w in trial):
         return False
     offsets = [_compensated_ms(w.position_s, w.estimate.delay_ms, speed) for w in trial]
